@@ -166,4 +166,32 @@ describe("package entry points", () => {
 
     await expect(load.importPackage("main-only/missing")).rejects.toThrow();
   });
+
+  for (const [name, packageJson] of [
+    ["main", { type: "commonjs", main: "./lib.mjs" }],
+    ["exports", { exports: { import: "./lib.mjs", require: "./lib.cjs" } }],
+  ] as const) {
+    it(`should load .mjs targets as ESM regardless of type (${name})`, async () => {
+      await writePackage(`mjs-${name}`, packageJson, {
+        "lib.mjs": `export default Object.freeze({ format: "esm" });`,
+        "lib.cjs": `module.exports = { format: "cjs" };`,
+      });
+
+      const { default: value } = await load.importPackage(`mjs-${name}`);
+      expect(value).toEqual({ format: "esm" });
+      expect(Object.isFrozen(value)).toEqual(true);
+    });
+  }
+
+  it("should load .cjs targets of the import condition as CommonJS", async () => {
+    await writePackage(
+      "cjs-import",
+      { type: "module", exports: { import: "./lib.cjs" } },
+      { "lib.cjs": `module.exports = { format: "cjs" };` }
+    );
+
+    expect((await load.importPackage("cjs-import")).default).toEqual({
+      format: "cjs",
+    });
+  });
 });
