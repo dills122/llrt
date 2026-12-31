@@ -172,7 +172,10 @@ describe("package entry points", () => {
       }
     );
 
-    expect((await load.importPackage("subpaths")).name).toEqual("lib");
+    const lib = await load.importPackage("subpaths");
+    expect(lib.name).toEqual("lib");
+    // CommonJS modules also have a default export
+    expect("default" in lib).toEqual(false);
     expect((await load.importPackage("subpaths/feature")).name).toEqual(
       "feature"
     );
