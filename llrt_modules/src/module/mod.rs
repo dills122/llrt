@@ -48,7 +48,7 @@ impl ModuleNames<'_> {
 pub struct RequireState<'js> {
     pub cache: HashMap<Rc<str>, Value<'js>>,
     pub exports: HashMap<Rc<str>, Value<'js>>,
-    pub progress: HashMap<Rc<str>, Object<'js>>,
+    pub progress: HashSet<Rc<str>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for RequireState<'js> {

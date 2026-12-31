@@ -4,13 +4,8 @@ use std::{cell::RefCell, collections::HashSet, fs, rc::Rc};
 
 use llrt_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use llrt_json::parse::json_parse;
-use llrt_utils::{
-    ctx::CtxExt,
-    io::BYTECODE_FILE_EXT,
-    primordials::{BasePrimordials, Primordial},
-    provider::ProviderType,
-};
-use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Filter, Function, Module, Object, Result, Value};
+use llrt_utils::{ctx::CtxExt, io::BYTECODE_FILE_EXT, provider::ProviderType};
+use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Function, Module, Object, Result, Type, Value};
 use tokio::time::Instant;
 use tracing::trace;
 
@@ -89,15 +84,19 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
         return Ok(json);
     }
 
-    if let Some(obj) = state.progress.get(&import_name) {
-        let value = obj.clone().into_value();
-        return Ok(value);
+    // Cyclic requires get the current exports
+    if state.progress.contains(&import_name) {
+        return Ok(state.exports[&import_name].clone());
     }
 
     trace!("Require: {}", import_specifier);
 
     let obj = Object::new(ctx.clone())?;
-    state.progress.insert(import_name.clone(), obj.clone());
+    state.progress.insert(import_name.clone());
+    state
+        .exports
+        .entry(import_name.clone())
+        .or_insert_with(|| obj.clone().into_value());
     drop(state);
 
     let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
@@ -113,9 +112,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     register_finalization_registry(&ctx, obj.clone().into_value(), uid)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
-    let imported_object = loop {
+    let import_result = loop {
         if let Some(x) = import_promise.result::<Object>() {
-            break x?;
+            break x;
         }
 
         if deadline < Instant::now() {
@@ -124,52 +123,26 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
         if let Err(err) = ctx.drain_jobs() {
             let value = err.into_value(&ctx)?;
-            return Err(ctx.throw(value));
+            break Err(ctx.throw(value));
         }
     };
 
     let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
     let mut state = binding.borrow_mut();
 
-    let exports_obj = state.exports.get(&import_name).cloned();
+    state.progress.remove(&import_name);
+    let imported_object = import_result?;
 
-    state.progress.remove(import_name.as_ref());
-
-    if let Some(exports_obj) = exports_obj {
-        if exports_obj.type_of() == rquickjs::Type::Object {
-            if state
-                .progress
-                .values()
-                .any(|progress| exports_obj == progress.clone().into_value())
-            {
-                state.cache.insert(import_name, exports_obj.clone());
-                return Ok(exports_obj);
-            }
-
-            drop(state);
-            let exports = unsafe { exports_obj.as_object().unwrap_unchecked() };
-
-            let primordials = BasePrimordials::get(&ctx)?;
-            let get_descriptor = primordials.function_get_own_property_descriptor.clone();
-            let define_property = primordials.function_define_property.clone();
-            let keys: Vec<Value> = exports
-                .own_keys(Filter::new().private().string().symbol())
-                .collect::<Result<_>>()?;
-            for key in keys {
-                let descriptor: Value = get_descriptor.call((exports.clone(), key.clone()))?;
-                define_property.call::<_, Value>((obj.clone(), key, descriptor))?;
-            }
-        } else {
-            //we have explicitly set it
-            state.cache.insert(import_name, exports_obj.clone());
-            return Ok(exports_obj);
-        }
-    } else {
-        drop(state);
+    let exports = state.exports[&import_name].clone();
+    if exports.type_of() != Type::Object {
+        //we have explicitly set it
+        state.cache.insert(import_name, exports.clone());
+        return Ok(exports);
     }
 
-    let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
-    let mut state = binding.borrow_mut();
+    // Setting named ES module exports below can call setters
+    drop(state);
+    let obj: Object = exports.get()?;
 
     let props = imported_object.props::<String, Value>();
 
@@ -184,7 +157,10 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
                 }
             }
             let default_object = default_object.clone().into_value();
-            state.cache.insert(import_name, default_object.clone());
+            binding
+                .borrow_mut()
+                .cache
+                .insert(import_name, default_object.clone());
             return Ok(default_object);
         }
     }
@@ -196,6 +172,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let value = obj.into_value();
 
-    state.cache.insert(import_name, value.clone());
+    binding
+        .borrow_mut()
+        .cache
+        .insert(import_name, value.clone());
     Ok(value)
 }
