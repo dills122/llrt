@@ -768,12 +768,12 @@ fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
     }
 }
 
-fn resolve_package_file<'a>(
+fn resolve_package_file(
     package_json: &BorrowedValue<'_>,
     package_dir: &str,
     modules_name: &str,
     is_esm: bool,
-) -> Result<(Cow<'a, str>, bool)> {
+) -> Result<(Cow<'static, str>, bool)> {
     let (path, resolve_path, is_cjs) = package_exports_resolve(package_json, modules_name, is_esm)?;
     let path = resolve_path.as_deref().unwrap_or(path);
     let path = to_abs_path(correct_extensions([package_dir, path].concat()))?;
@@ -1062,7 +1062,9 @@ fn correct_extensions<'a>(x: String) -> Cow<'a, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_package_exports, package_exports_resolve, CJS_LOADER_PREFIX};
+    use super::{
+        load_package_exports, nested_exports_resolve, package_exports_resolve, CJS_LOADER_PREFIX,
+    };
 
     #[test]
     fn package_subpath_with_extension_resolves_to_existing_file() {
@@ -1113,6 +1115,22 @@ mod tests {
 
     #[cfg(windows)]
     use super::{path, to_abs_path};
+
+    #[test]
+    fn nested_exports_resolve_targets() {
+        for exports in [
+            r#""./lib.js""#,
+            r#"{".":"./lib.js"}"#,
+            r#"{"types":"./lib.d.ts","default":"./lib.js"}"#,
+            r#"[{"unknown":"./unknown.js"},"./lib.js"]"#,
+            r#"{".":{"default":{"types":"./lib.d.ts","default":"./lib.js"}}}"#,
+        ] {
+            let mut json = [r#"{"exports":"#, exports, "}"].concat().into_bytes();
+            let json = simd_json::to_borrowed_value(&mut json).unwrap();
+            let target = nested_exports_resolve(&json, ".", true);
+            assert_eq!(target.as_deref(), Some("./lib.js"), "{exports}");
+        }
+    }
 
     #[test]
     fn module_field_resolves_as_esm() {
