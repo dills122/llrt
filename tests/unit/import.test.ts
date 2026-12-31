@@ -76,6 +76,20 @@ describe("import", () => {
     expect(named).toEqual(exported);
   });
 
+  it("should skip export names of a cjs module that are not valid unicode", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/surrogate-name.cjs`);
+
+    expect(mod.named).toBe(2);
+    expect(mod.default["\ud800"]).toBe(1);
+  });
+
+  it("should read the exports of a cjs module once and in order", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/getter-order.cjs`);
+
+    expect([...mod.calls]).toEqual(["second", "first"]);
+    expect([mod.second, mod.first]).toEqual([1, 2]);
+  });
+
   it("should import a cjs module with export names used by the cjs wrapper", async () => {
     const mod = await import(`${CWD}/fixtures/cjs-exports/wrapper-names.cjs`);
 

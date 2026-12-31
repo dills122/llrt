@@ -7,4 +7,7 @@ module.exports = {
   foo: 6,
   "foo\0bar": 7,
   "default\0": 8,
+  "3d": 9,
+  "-1": 10,
+  1.5: 11,
 };

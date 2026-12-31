@@ -6,7 +6,7 @@ use llrt_json::escape::{escape_json, escape_json_string};
 use llrt_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    Ctx, Exception, Function, Module, Object, Result, Value,
+    Ctx, Error, Exception, Function, Module, Object, Result, Value,
 };
 use tracing::trace;
 
@@ -27,9 +27,12 @@ impl PackageLoader {
         module.push_str(name);
         module.push_str("\");export default value?.default||value;");
         if let Some(obj) = export_object.as_object() {
-            let keys: Result<Vec<String>> = obj.keys().collect();
-            let keys = keys?;
-            append_named_exports(&mut module, &keys);
+            let keys: Result<Vec<String>> = obj
+                .keys()
+                // Names with lone surrogates can't be exported
+                .filter(|key| !matches!(key, Err(Error::Utf8(_))))
+                .collect();
+            append_named_exports(&mut module, &keys?);
         }
         Module::declare(ctx, name, module)
     }
@@ -148,7 +151,7 @@ fn append_named_exports(module: &mut String, keys: &[String]) {
     let mut itoa_buffer = itoa::Buffer::new();
     let mut exports = String::from(";export{");
 
-    // Indexes are not exported, importing a large array or buffer would take seconds
+    // Names of only digits are not exported, a large array or buffer would take seconds to import
     let is_index = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
     let named_keys = keys
         .iter()
