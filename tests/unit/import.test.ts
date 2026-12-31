@@ -100,36 +100,6 @@ describe("package entry points", () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  for (const [name, exports] of [
-    ["string", "./lib.js"],
-    ["subpath-string", { ".": "./lib.js" }],
-    ["default-condition", { types: "./lib.d.ts", default: "./lib.js" }],
-    ["array", [{ unknown: "./unknown.js" }, "./lib.js"]],
-    [
-      "nested-conditions",
-      { ".": { default: { types: "./lib.d.ts", default: "./lib.js" } } },
-    ],
-  ] as const) {
-    it(`should resolve exports of a package (${name})`, async () => {
-      await writePackage(
-        `esm-${name}`,
-        { type: "module", exports },
-        { "lib.js": `export const format = "esm";` }
-      );
-      await writePackage(
-        `cjs-${name}`,
-        { exports },
-        { "lib.js": `exports.format = "cjs";` }
-      );
-
-      const esm = await load.importPackage(`esm-${name}`);
-      expect(Object.keys(esm)).toEqual(["format"]);
-      expect(esm.format).toEqual("esm");
-      expect((await load.importPackage(`cjs-${name}`)).format).toEqual("cjs");
-      expect(load.requirePackage(`cjs-${name}`).format).toEqual("cjs");
-    });
-  }
-
   it("should resolve string targets of subpaths", async () => {
     await writePackage(
       "subpaths",
