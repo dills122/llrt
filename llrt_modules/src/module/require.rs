@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, collections::HashSet, fs, rc::Rc};
 
-use llrt_hooking::{invoke_async_hook, HookType};
+use llrt_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use llrt_json::parse::json_parse;
 use llrt_utils::{
     ctx::CtxExt,
@@ -93,7 +93,7 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let current_exports = state.exports.get(&import_name).cloned();
     if let Some((obj, is_required)) = state.progress.get_mut(&import_name) {
-        // Functions can't be copied to the placeholder
+        // Only plain objects and instances can be copied to the placeholder
         if let Some(exports) = current_exports.filter(|e| e.type_of() != Type::Object) {
             return Ok(exports);
         }
@@ -120,6 +120,7 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     // SAFETY: Since it checks in advance whether it is an Object type, we can always get a pointer to the object.
     let uid = unsafe { qjs::JS_VALUE_GET_PTR(obj.as_object().unwrap().as_raw()) } as usize;
+    register_finalization_registry(&ctx, obj.clone().into_value(), uid)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
     let import_result = loop {
@@ -183,8 +184,17 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
                 let descriptor: Value = get_descriptor.call((exports.clone(), key.clone()))?;
                 define_property.call::<_, Value>((obj.clone(), key, descriptor))?;
             }
-            if let Some(prototype) = exports.get_prototype() {
-                obj.set_prototype(Some(&prototype))?;
+
+            // The methods of built-ins like Map throw when they are called on a copy
+            let is_built_in =
+                unsafe { qjs::JS_GetClassID(exports.as_raw()) != qjs::JS_GetClassID(obj.as_raw()) };
+            if !has_named_exports && !is_built_in {
+                if let Some(prototype) = exports.get_prototype() {
+                    // Fails if the exports inherit from the placeholder
+                    if obj.set_prototype(Some(&prototype)).is_err() {
+                        ctx.catch();
+                    }
+                }
             }
         } else {
             //we have explicitly set it
