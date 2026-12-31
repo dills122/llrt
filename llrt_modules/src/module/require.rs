@@ -113,9 +113,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     register_finalization_registry(&ctx, obj.clone().into_value(), uid)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
-    let imported_object = loop {
+    let import_result = loop {
         if let Some(x) = import_promise.result::<Object>() {
-            break x?;
+            break x;
         }
 
         if deadline < Instant::now() {
@@ -124,7 +124,7 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
         if let Err(err) = ctx.drain_jobs() {
             let value = err.into_value(&ctx)?;
-            return Err(ctx.throw(value));
+            break Err(ctx.throw(value));
         }
     };
 
@@ -134,6 +134,8 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     let exports_obj = state.exports.get(&import_name).cloned();
 
     state.progress.remove(import_name.as_ref());
+
+    let imported_object = import_result?;
 
     if let Some(exports_obj) = exports_obj {
         if exports_obj.type_of() == rquickjs::Type::Object {
