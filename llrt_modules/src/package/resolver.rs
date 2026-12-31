@@ -773,6 +773,35 @@ fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
     }
 }
 
+// Resolves a path, a list of alternatives or an object of conditions to a path
+fn resolve_exports_target<'a>(target: &'a BorrowedValue<'a>, ident: &str) -> Option<&'a str> {
+    match target {
+        BorrowedValue::String(path) => Some(path.as_ref()),
+        BorrowedValue::Array(targets) => targets
+            .iter()
+            .find_map(|target| resolve_exports_target(target, ident)),
+        BorrowedValue::Object(conditions) => {
+            let platform = conditions.get(LLRT_PLATFORM.as_str());
+            let module = conditions.get(ident);
+            let default = conditions.get("default");
+
+            // Check for platform(browser or node) -> [import | require]
+            platform
+                .and_then(|platform| get_string_field(platform, ident))
+                // Check for [import | require] -> default
+                .or_else(|| module.and_then(|module| get_string_field(module, "default")))
+                // Check for platform(browser or node), [import | require] and default
+                .or_else(|| {
+                    [platform, module, default]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|target| resolve_exports_target(target, ident))
+                })
+        },
+        _ => None,
+    }
+}
+
 // Implementation equivalent to PACKAGE_EXPORTS_RESOLVE including RESOLVE_ESM_MATCH
 fn package_exports_resolve<'a>(
     package_json: &'a BorrowedValue<'a>,
@@ -798,83 +827,30 @@ fn package_exports_resolve<'a>(
         let is_cjs =
             !matches!(map.get("type"), Some(BorrowedValue::String(ref _type)) if _type == "module");
 
-        if let Some(BorrowedValue::Object(exports)) = map.get("exports") {
-            if let Some(BorrowedValue::Object(name)) = exports.get(modules_name) {
-                // Check for exports -> name -> platform(browser or node) -> [import | require]
-                if let Some(BorrowedValue::Object(platform)) = name.get(LLRT_PLATFORM.as_str()) {
-                    if let Some(BorrowedValue::String(ident)) = platform.get(ident) {
-                        return Ok((ident.as_ref(), None, is_cjs));
-                    }
+        if let Some(exports) = map.get("exports") {
+            if let BorrowedValue::Object(subpaths) = exports {
+                // Check for exports -> name
+                if let Some(target) = subpaths
+                    .get(modules_name)
+                    .and_then(|target| resolve_exports_target(target, ident))
+                {
+                    return Ok((target, None, is_cjs));
                 }
-                // Check for exports -> name -> [import | require] -> default
-                if let Some(BorrowedValue::Object(ident)) = name.get(ident) {
-                    if let Some(BorrowedValue::String(default)) = ident.get("default") {
-                        return Ok((default.as_ref(), None, is_cjs));
-                    }
-                }
-                // Check for exports -> name -> platform(browser or node)
-                if let Some(BorrowedValue::String(platform)) = name.get(LLRT_PLATFORM.as_str()) {
-                    return Ok((platform.as_ref(), None, is_cjs));
-                }
-                // Check for exports -> name -> [import | require]
-                if let Some(BorrowedValue::String(ident)) = name.get(ident) {
-                    return Ok((ident.as_ref(), None, is_cjs));
-                }
-                // Check for exports -> name -> default
-                if let Some(BorrowedValue::String(default)) = name.get("default") {
-                    return Ok((default.as_ref(), None, is_cjs));
-                }
-            }
-            // Check for wildcard pattern
-            if let Some(scope) = wildcard.1 {
-                // Check for exports -> scope -> platform(browser or node) -> [import | require]
-                if let Some(BorrowedValue::Object(name)) = exports.get(scope.as_str()) {
-                    if let Some(BorrowedValue::Object(platform)) = name.get(LLRT_PLATFORM.as_str())
+                // Check for wildcard pattern
+                if let Some(scope) = wildcard.1 {
+                    if let Some(target) = subpaths
+                        .get(scope.as_str())
+                        .and_then(|target| resolve_exports_target(target, ident))
                     {
-                        if let Some(BorrowedValue::String(ident)) = platform.get(ident) {
-                            let resolve_star = replace_star(ident, wildcard.0.unwrap());
-                            return Ok((ident.as_ref(), Some(resolve_star), is_cjs));
-                        }
-                    }
-                    // Check for exports -> scope -> [import | require] -> default
-                    if let Some(BorrowedValue::Object(ident)) = name.get(ident) {
-                        if let Some(BorrowedValue::String(default)) = ident.get("default") {
-                            let resolve_star = replace_star(default, wildcard.0.unwrap());
-                            return Ok((default.as_ref(), Some(resolve_star), is_cjs));
-                        }
-                    }
-                    // Check for exports -> scope -> platform(browser or node)
-                    if let Some(BorrowedValue::String(platform)) = name.get(LLRT_PLATFORM.as_str())
-                    {
-                        let resolve_star = replace_star(platform, wildcard.0.unwrap());
-                        return Ok((platform.as_ref(), Some(resolve_star), is_cjs));
-                    }
-                    // Check for exports -> scope -> [import | require]
-                    if let Some(BorrowedValue::String(ident)) = name.get(ident) {
-                        let resolve_star = replace_star(ident, wildcard.0.unwrap());
-                        return Ok((ident.as_ref(), Some(resolve_star), is_cjs));
-                    }
-                    //  Check for exports -> scope -> default
-                    if let Some(BorrowedValue::String(default)) = name.get("default") {
-                        let resolve_star = replace_star(default, wildcard.0.unwrap());
-                        return Ok((default.as_ref(), Some(resolve_star), is_cjs));
+                        let resolve_star = replace_star(target, wildcard.0.unwrap());
+                        return Ok((target, Some(resolve_star), is_cjs));
                     }
                 }
             }
-            // Check for exports -> [import | require] -> default
-            if let Some(BorrowedValue::Object(ident)) = exports.get(ident) {
-                if let Some(BorrowedValue::String(default)) = ident.get("default") {
-                    return Ok((default.as_ref(), None, is_cjs));
-                }
-            }
-            // Check for exports -> [import | require]
-            if let Some(BorrowedValue::String(ident)) = exports.get(ident) {
-                return Ok((ident.as_ref(), None, is_cjs));
-            }
-            // [CJS only] Check for exports -> default
-            if !is_esm {
-                if let Some(BorrowedValue::String(default)) = exports.get("default") {
-                    return Ok((default.as_ref(), None, is_cjs));
+            // Check for exports without subpaths
+            if modules_name == "." {
+                if let Some(target) = resolve_exports_target(exports, ident) {
+                    return Ok((target, None, is_cjs));
                 }
             }
         }

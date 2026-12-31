@@ -1,3 +1,7 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 const CWD = process.cwd();
 
 describe("import", () => {
@@ -49,11 +53,117 @@ describe("import", () => {
     // Normalize path separators for cross-platform compatibility
     const normalizedUrl = url.replaceAll("\\", "/");
     expect(
-      normalizedUrl.endsWith("/llrt_core/bundle/js/__tests__/unit/import.test.js")
+      normalizedUrl.endsWith(
+        "/llrt_core/bundle/js/__tests__/unit/import.test.js"
+      )
     ).toEqual(true);
   });
 
   it("regression testing for issue #1492", async () => {
     await import(`${CWD}/fixtures/test1492/index.js`);
+  });
+});
+
+describe("package entry points", () => {
+  let root: string;
+  // Not bundled, so bare specifiers are resolved by LLRT
+  let load: {
+    importPackage: (name: string) => Promise<any>;
+    requirePackage: (name: string) => any;
+  };
+
+  const writePackage = async (
+    name: string,
+    packageJson: object,
+    files: Record<string, string>
+  ) => {
+    const dir = path.join(root, "node_modules", name);
+    for (const [file, source] of Object.entries({
+      "package.json": JSON.stringify({ name, ...packageJson }),
+      ...files,
+    })) {
+      await fs.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+      await fs.writeFile(path.join(dir, file), source);
+    }
+  };
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "llrt-packages-"));
+    const filename = path.join(root, "load.mjs");
+    await fs.writeFile(
+      filename,
+      `export const importPackage = (name) => import(name);
+       export const requirePackage = (name) => require(name);`
+    );
+    load = await import(filename);
+  });
+
+  afterAll(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  for (const [name, exports] of [
+    ["string", "./lib.js"],
+    ["subpath-string", { ".": "./lib.js" }],
+    ["default-condition", { types: "./lib.d.ts", default: "./lib.js" }],
+    ["array", [{ unknown: "./unknown.js" }, "./lib.js"]],
+    [
+      "nested-conditions",
+      { ".": { browser: { types: "./lib.d.ts", default: "./lib.js" } } },
+    ],
+  ] as const) {
+    it(`should resolve exports of a package (${name})`, async () => {
+      await writePackage(
+        `esm-${name}`,
+        { type: "module", exports },
+        { "lib.js": `export const format = "esm";` }
+      );
+      await writePackage(
+        `cjs-${name}`,
+        { exports },
+        { "lib.js": `exports.format = "cjs";` }
+      );
+
+      const esm = await load.importPackage(`esm-${name}`);
+      expect(Object.keys(esm)).toEqual(["format"]);
+      expect(esm.format).toEqual("esm");
+      expect((await load.importPackage(`cjs-${name}`)).format).toEqual("cjs");
+      expect(load.requirePackage(`cjs-${name}`).format).toEqual("cjs");
+    });
+  }
+
+  it("should resolve string targets of subpaths", async () => {
+    await writePackage(
+      "subpaths",
+      {
+        type: "module",
+        exports: {
+          ".": "./lib.js",
+          "./feature": "./src/feature.js",
+          "./utils/*": "./src/utils/*.js",
+        },
+      },
+      {
+        "lib.js": `export const name = "lib";`,
+        "src/feature.js": `export const name = "feature";`,
+        "src/utils/a.js": `export const name = "a";`,
+      }
+    );
+
+    expect((await load.importPackage("subpaths")).name).toEqual("lib");
+    expect((await load.importPackage("subpaths/feature")).name).toEqual(
+      "feature"
+    );
+    expect((await load.importPackage("subpaths/utils/a")).name).toEqual("a");
+  });
+
+  it("should not resolve a missing subpath to the main export", async () => {
+    await writePackage(
+      "main-only",
+      { type: "module", exports: "./lib.js" },
+      { "lib.js": "" }
+    );
+
+    await expect(load.importPackage("main-only/missing")).rejects.toThrow();
   });
 });
