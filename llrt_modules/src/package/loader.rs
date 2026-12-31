@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, fs::File, io::Read};
 
-use llrt_json::escape::escape_json_string;
+use llrt_json::escape::{escape_json, escape_json_string};
 use llrt_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    Ctx, Exception, Function, Module, Object, Result, Value,
+    Ctx, Error, Exception, Function, Module, Object, Result, Value,
 };
 use tracing::trace;
 
@@ -23,13 +23,15 @@ impl PackageLoader {
         let export_object: Value = require.call((&cjs_specifier,))?;
         let mut module = String::with_capacity(name.len() + 512);
         module.push_str("const value = require(\"");
-
-        module.push_str(name);
-        module.push_str("\");export default value.default||value;");
+        escape_json_string(&mut module, name.as_bytes());
+        module.push_str("\");export default value?.default||value;");
         if let Some(obj) = export_object.as_object() {
-            let keys: Result<Vec<String>> = obj.keys().collect();
-            let keys = keys?;
-            append_named_exports(&mut module, &keys);
+            let keys: Result<Vec<String>> = obj
+                .keys()
+                // Names with lone surrogates can't be exported
+                .filter(|key| !matches!(key, Err(Error::Utf8(_))))
+                .collect();
+            append_named_exports(&mut module, &keys?);
         }
         Module::declare(ctx, name, module)
     }
@@ -145,27 +147,34 @@ impl Loader for PackageLoader {
 }
 
 fn append_named_exports(module: &mut String, keys: &[String]) {
-    let named_keys = keys
+    // Indexes are skipped, large arrays and buffers would have too many exports
+    let is_index = |key: &str| {
+        key.parse::<u32>()
+            .is_ok_and(|index| index != u32::MAX && itoa::Buffer::new().format(index) == key)
+    };
+    let names: Vec<String> = keys
         .iter()
-        .filter(|key| key.as_str() != "default")
-        .collect::<Vec<_>>();
+        .filter(|key| key.as_str() != "default" && !is_index(key))
+        .map(|key| escape_json(key.as_bytes()))
+        .collect();
 
-    if named_keys.is_empty() {
-        return;
+    // A name may not be an identifier, or may clash with `value`, so each one is
+    // read into a numbered variable and exported with a string name
+    let mut itoa_buffer = itoa::Buffer::new();
+    for (index, name) in names.iter().enumerate() {
+        let index = itoa_buffer.format(index);
+        for part in ["const e", index, "=value[\"", name, "\"];"] {
+            module.push_str(part);
+        }
     }
 
-    module.push_str("const{");
-    for key in &named_keys {
-        module.push_str(key);
-        module.push(',');
+    module.push_str("export{");
+    for (index, name) in names.iter().enumerate() {
+        let index = itoa_buffer.format(index);
+        for part in ["e", index, " as\"", name, "\","] {
+            module.push_str(part);
+        }
     }
-    module.truncate(module.len() - 1);
-    module.push_str("}=value;export{");
-    for key in named_keys {
-        module.push_str(key);
-        module.push(',');
-    }
-    module.truncate(module.len() - 1);
     module.push_str("};");
 }
 
@@ -176,7 +185,7 @@ mod tests {
     #[test]
     fn cjs_module_with_only_default_export_has_valid_syntax() {
         let mut source =
-            String::from("const value = require(\"pkg\");export default value.default||value;");
+            String::from("const value = require(\"pkg\");export default value?.default||value;");
         append_named_exports(&mut source, &["default".to_string()]);
 
         let runtime = rquickjs::Runtime::new().unwrap();

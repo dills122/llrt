@@ -335,6 +335,10 @@ Lightweight and fast hash classes for LLRT.
 
 [registerHooks](https://nodejs.org/api/module.html#moduleregisterhooksoptions)
 
+Importing a CommonJS module exposes its enumerable string keys as named exports.
+Array indexes and names with unpaired surrogates are only available on the default
+export.
+
 ## net
 
 > [!WARNING]
