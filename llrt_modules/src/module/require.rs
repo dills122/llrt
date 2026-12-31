@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, collections::HashSet, fs, rc::Rc};
 
-use llrt_hooking::{invoke_async_hook, register_finalization_registry, HookType};
+use llrt_hooking::{invoke_async_hook, HookType};
 use llrt_json::parse::json_parse;
 use llrt_utils::{
     ctx::CtxExt,
@@ -93,7 +93,8 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let current_exports = state.exports.get(&import_name).cloned();
     if let Some((obj, is_required)) = state.progress.get_mut(&import_name) {
-        if let Some(exports) = current_exports.filter(|exports| !is_plain_object(exports, obj)) {
+        // Functions can't be copied to the placeholder
+        if let Some(exports) = current_exports.filter(|e| e.type_of() != Type::Object) {
             return Ok(exports);
         }
         *is_required = true;
@@ -119,7 +120,6 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     // SAFETY: Since it checks in advance whether it is an Object type, we can always get a pointer to the object.
     let uid = unsafe { qjs::JS_VALUE_GET_PTR(obj.as_object().unwrap().as_raw()) } as usize;
-    register_finalization_registry(&ctx, obj.clone().into_value(), uid)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
     let import_result = loop {
@@ -162,17 +162,15 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
             let exports = unsafe { exports_obj.as_object().unwrap_unchecked() };
             let has_named_exports = imported_object.keys::<Value>().next().is_some();
-
-            // CommonJS code is strict here, it would throw when it adds properties to frozen exports
             let is_extensible =
                 unsafe { qjs::JS_IsExtensible(ctx.as_raw().as_ptr(), exports.as_raw()) } == 1;
 
+            // CommonJS code is strict here, adding properties to frozen exports would throw
             if !is_required && !has_named_exports && is_extensible {
                 state.cache.insert(import_name, exports_obj.clone());
                 return Ok(exports_obj);
             }
 
-            // Getters and setters can call require
             drop(state);
 
             let primordials = BasePrimordials::get(&ctx)?;
@@ -185,13 +183,8 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
                 let descriptor: Value = get_descriptor.call((exports.clone(), key.clone()))?;
                 define_property.call::<_, Value>((obj.clone(), key, descriptor))?;
             }
-
-            if !has_named_exports && !is_plain_object(&exports_obj, &obj) {
-                binding
-                    .borrow_mut()
-                    .cache
-                    .insert(import_name, exports_obj.clone());
-                return Ok(exports_obj);
+            if let Some(prototype) = exports.get_prototype() {
+                obj.set_prototype(Some(&prototype))?;
             }
         } else {
             //we have explicitly set it
@@ -232,13 +225,4 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     state.cache.insert(import_name, value.clone());
     Ok(value)
-}
-
-/// Functions and instances don't work when their properties are copied to the placeholder
-fn is_plain_object<'js>(exports: &Value<'js>, placeholder: &Object<'js>) -> bool {
-    exports.type_of() == Type::Object
-        && exports
-            .as_object()
-            .and_then(|exports| exports.get_prototype())
-            .is_none_or(|prototype| Some(prototype) == placeholder.get_prototype())
 }

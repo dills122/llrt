@@ -1,10 +1,8 @@
-class Counter {
-  count = 0;
-
+class Counter extends Map {
   increment() {
-    return ++this.count;
+    this.set("count", this.get("count") + 1);
+    module.exports.incremented = true;
   }
 }
 
-module.exports = new Counter();
-module.exports.Counter = Counter;
+module.exports = new Counter([["count", 0]]);
