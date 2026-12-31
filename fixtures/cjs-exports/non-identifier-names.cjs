@@ -1,9 +1,9 @@
 module.exports = {
   "": 1,
-  0: 2,
-  class: 3,
-  "foo-bar": 4,
-  "'\"\\\n": 5,
+  class: 2,
+  "foo-bar": 3,
+  "'\"\\\r\n": 4,
+  "é😀\u2028": 5,
   foo: 6,
   "foo\0bar": 7,
   "default\0": 8,

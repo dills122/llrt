@@ -775,30 +775,29 @@ fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
 }
 
 // Resolves a path, a list of alternatives or an object of conditions to a path
-fn resolve_exports_target<'a>(target: &'a BorrowedValue<'a>, ident: &str) -> Option<&'a str> {
+fn resolve_exports_target<'a>(
+    target: &'a BorrowedValue<'a>,
+    conditions: &[&str],
+) -> Option<&'a str> {
     match target {
         BorrowedValue::String(path) => Some(path.as_ref()),
         BorrowedValue::Array(targets) => targets
             .iter()
-            .find_map(|target| resolve_exports_target(target, ident)),
-        BorrowedValue::Object(conditions) => {
-            let platform = conditions.get(LLRT_PLATFORM.as_str());
-            let module = conditions.get(ident);
-            let default = conditions.get("default");
-
-            // Check for platform(browser or node) -> [import | require]
-            platform
-                .and_then(|platform| get_string_field(platform, ident))
-                // Check for [import | require] -> default
-                .or_else(|| module.and_then(|module| get_string_field(module, "default")))
-                // Check for platform(browser or node), [import | require] and default
-                .or_else(|| {
-                    [platform, module, default]
-                        .into_iter()
-                        .flatten()
-                        .find_map(|target| resolve_exports_target(target, ident))
+            .find_map(|target| resolve_exports_target(target, conditions)),
+        BorrowedValue::Object(targets) => conditions
+            .windows(2)
+            // Check for platform -> [import | require] and [import | require] -> default
+            .find_map(|pair| get_string_field(targets.get(pair[0])?, pair[1]))
+            .or_else(|| {
+                conditions
+                    .iter()
+                    .find_map(|condition| get_string_field(target, condition))
+            })
+            .or_else(|| {
+                conditions.iter().find_map(|condition| {
+                    resolve_exports_target(targets.get(*condition)?, conditions)
                 })
-        },
+            }),
         _ => None,
     }
 }
@@ -829,28 +828,32 @@ fn package_exports_resolve<'a>(
             !matches!(map.get("type"), Some(BorrowedValue::String(ref _type)) if _type == "module");
 
         if let Some(exports) = map.get("exports") {
+            let conditions = [LLRT_PLATFORM.as_str(), ident, "default"];
+
             if let BorrowedValue::Object(subpaths) = exports {
                 // Check for exports -> name
                 if let Some(target) = subpaths
                     .get(modules_name)
-                    .and_then(|target| resolve_exports_target(target, ident))
+                    .and_then(|target| resolve_exports_target(target, &conditions))
                 {
                     return Ok((target, None, is_cjs));
                 }
                 // Check for wildcard pattern
-                if let Some(scope) = wildcard.1 {
+                if let Some(scope) = wildcard.1.filter(|_| !subpaths.contains_key(modules_name)) {
                     if let Some(target) = subpaths
                         .get(scope.as_str())
-                        .and_then(|target| resolve_exports_target(target, ident))
+                        .and_then(|target| resolve_exports_target(target, &conditions))
                     {
                         let resolve_star = replace_star(target, wildcard.0.unwrap());
                         return Ok((target, Some(resolve_star), is_cjs));
                     }
                 }
             }
-            // Check for exports without subpaths
+            // Check for exports without subpaths, where the platform is the last condition
             if modules_name == "." {
-                if let Some(target) = resolve_exports_target(exports, ident) {
+                if let Some(target) = resolve_exports_target(exports, &conditions[1..])
+                    .or_else(|| resolve_exports_target(exports, &conditions))
+                {
                     return Ok((target, None, is_cjs));
                 }
             }
@@ -1025,6 +1028,77 @@ mod tests {
         });
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exports_conditions_precedence() {
+        // (exports, subpath, import, require), "main" is used when nothing matches
+        for (exports, subpath, import, require) in [
+            // Conditions without subpaths, the platform is the last one
+            (
+                r#"{"browser":"b","import":"i","require":"r"}"#,
+                ".",
+                "i",
+                "r",
+            ),
+            (r#"{"import":"i","browser":"b"}"#, ".", "i", "b"),
+            (r#"{"browser":"b","default":"d"}"#, ".", "d", "d"),
+            (r#"{"browser":{"default":"b"},"node":"n"}"#, ".", "b", "b"),
+            (
+                r#"{"import":{"browser":"b","default":"i"},"default":{"require":"r"}}"#,
+                ".",
+                "i",
+                "r",
+            ),
+            (r#"{"node":"n","unknown":"u"}"#, ".", "main", "main"),
+            // Conditions of a subpath, the platform is the first one
+            (r#"{".":{"import":"i","browser":"b"}}"#, ".", "b", "b"),
+            (r#"{".":{"default":"d","import":"i"}}"#, ".", "i", "d"),
+            (
+                r#"{".":{"browser":"b","import":{"default":"i"}}}"#,
+                ".",
+                "i",
+                "b",
+            ),
+            (
+                r#"{".":{"browser":{"import":"b"},"import":{"default":"i"},"require":"r"}}"#,
+                ".",
+                "b",
+                "r",
+            ),
+            // A path is preferred over nested conditions
+            (
+                r#"{".":{"browser":{"types":"t","default":"b"},"import":"i"}}"#,
+                ".",
+                "i",
+                "b",
+            ),
+            (
+                r#"{".":{"import":{"node":"n","default":{"default":"i"}},"default":"d"}}"#,
+                ".",
+                "d",
+                "d",
+            ),
+            (r#"[{"unknown":"u"},"a","b"]"#, ".", "a", "a"),
+            // Subpaths
+            (r#""a""#, "x/y", "main", "main"),
+            (r#"{".":"a"}"#, "x/y", "main", "main"),
+            (r#"{"./x/*":"w/*"}"#, "x/y", "w/y", "w/y"),
+            (r#"{"./x/*":"w/*","./x/y":"y"}"#, "x/y", "y", "y"),
+            (r#"{"./x/*":"w/*","./x/y":null}"#, "x/y", "main", "main"),
+        ] {
+            let mut package_json = [r#"{"main":"main","exports":"#, exports, "}"]
+                .concat()
+                .into_bytes();
+            let package_json = simd_json::to_borrowed_value(&mut package_json).unwrap();
+
+            for (is_esm, expected) in [(true, import), (false, require)] {
+                let (target, wildcard, _) =
+                    package_exports_resolve(&package_json, subpath, is_esm).unwrap();
+                let resolved = wildcard.unwrap_or_else(|| target.to_string());
+                assert_eq!(resolved, expected, "{exports} {subpath} import: {is_esm}");
+            }
+        }
     }
 
     #[cfg(windows)]

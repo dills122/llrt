@@ -148,7 +148,11 @@ fn append_named_exports(module: &mut String, keys: &[String]) {
     let mut itoa_buffer = itoa::Buffer::new();
     let mut exports = String::from(";export{");
 
-    let named_keys = keys.iter().filter(|key| key.as_str() != "default");
+    // Indexes are not exported, importing a large array or buffer would take seconds
+    let is_index = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
+    let named_keys = keys
+        .iter()
+        .filter(|key| key.as_str() != "default" && !is_index(key));
     for (index, key) in named_keys.enumerate() {
         module.push_str(if index == 0 { "const e" } else { ",e" });
         let index = itoa_buffer.format(index);
