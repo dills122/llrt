@@ -10,4 +10,7 @@ module.exports = {
   "3d": 9,
   "-1": 10,
   1.5: 11,
+  value: 12, // Names used by the generated module
+  e0: 13,
+  require: 14,
 };
