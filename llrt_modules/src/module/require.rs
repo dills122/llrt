@@ -168,6 +168,7 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
             // CommonJS code is strict here, adding properties to frozen exports would throw
             if !is_required && !has_named_exports && is_extensible {
+                state.unused_placeholders.push(obj);
                 state.cache.insert(import_name, exports_obj.clone());
                 return Ok(exports_obj);
             }
@@ -188,7 +189,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
             // The methods of built-ins like Map throw when they are called on a copy
             let is_built_in =
                 unsafe { qjs::JS_GetClassID(exports.as_raw()) != qjs::JS_GetClassID(obj.as_raw()) };
-            if !has_named_exports && !is_built_in {
+            // A module that required this one can have changed the prototype
+            let is_changed = obj.get_prototype().as_ref() != Some(&primordials.prototype_object);
+            if !has_named_exports && !is_built_in && !is_changed {
                 if let Some(prototype) = exports.get_prototype() {
                     // Fails if the exports inherit from the placeholder
                     if obj.set_prototype(Some(&prototype)).is_err() {
