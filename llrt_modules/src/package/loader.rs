@@ -28,7 +28,7 @@ impl PackageLoader {
         module.push_str("\");export default ");
         if export_object.type_of() == Type::Object {
             // The prototype of an instance can have a `default` property too
-            module.push_str("Object.hasOwn(value,\"default\")&&");
+            module.push_str("({}).hasOwnProperty.call(value,\"default\")&&");
         }
         module.push_str("value.default||value;");
         if let Some(obj) = export_object.as_object() {
