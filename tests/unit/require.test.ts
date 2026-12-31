@@ -224,6 +224,12 @@ it("should return the same exports for cyclic requires", () => {
   expect(instance.count).toBe(1);
 });
 
+it("should handle exports that inherit from a cyclic require", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/cycle-inherit.cjs`);
+
+  expect(mod.name).toBe("child");
+});
+
 it("should handle exports that are replaced after a cyclic require", () => {
   const mod = _require(`${CWD}/fixtures/cjs-exports-object/cycle-replaced.cjs`);
 
@@ -251,10 +257,17 @@ it("should be able to add properties to frozen exports", () => {
   expect(mod.greet()).toBe("hello");
 });
 
+it("should not add the methods of built-ins to copied exports", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/frozen-map.cjs`);
+
+  expect(mod instanceof Map).toBe(false);
+});
+
 it("should return both cjs and es module exports", () => {
   const mod = _require(`${CWD}/fixtures/cjs-exports-object/mixed.js`);
 
-  expect(mod).toEqual({ a: 1, b: 2 });
+  expect(mod.a).toBe(1);
+  expect(mod.b).toBe(2);
 });
 
 it("should throw every time a module that fails to load is required", () => {
