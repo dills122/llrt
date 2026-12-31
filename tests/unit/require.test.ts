@@ -205,3 +205,24 @@ it("should normalize paths before resolving cyclic requires", () => {
   expect(request.cycle).toBe(request);
   expect(request.done).toBe(true);
 });
+
+it("should return the exports object of cjs modules", () => {
+  const counter = _require(`${CWD}/fixtures/cjs-exports-object/instance.cjs`);
+  counter.increment();
+
+  expect(counter.get("count")).toBe(1);
+  expect(counter.incremented).toBe(true);
+});
+
+it("should be able to add properties to frozen exports", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/frozen.cjs`);
+  mod.b = 2;
+
+  expect(mod).toEqual({ a: 1, b: 2 });
+});
+
+it("should return both cjs and es module exports", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/mixed.js`);
+
+  expect(mod).toEqual({ a: 1, b: 2 });
+});
