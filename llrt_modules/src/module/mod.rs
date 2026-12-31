@@ -50,6 +50,8 @@ pub struct RequireState<'js> {
     pub exports: HashMap<Rc<str>, Value<'js>>,
     // Placeholders of the modules that are loading, and if they have been required meanwhile
     pub progress: HashMap<Rc<str>, (Object<'js>, bool)>,
+    // Placeholders that are not returned, async hooks use their address as id
+    pub unused_placeholders: Vec<Object<'js>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for RequireState<'js> {

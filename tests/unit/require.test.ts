@@ -230,6 +230,15 @@ it("should handle exports that inherit from a cyclic require", () => {
   expect(mod.name).toBe("child");
 });
 
+it("should keep the prototype that is set on a cyclic require", () => {
+  const mod = _require(
+    `${CWD}/fixtures/cjs-exports-object/cycle-prototype.cjs`
+  );
+
+  expect(mod.name).toBe("test");
+  expect(mod.greet()).toBe("hello");
+});
+
 it("should handle exports that are replaced after a cyclic require", () => {
   const mod = _require(`${CWD}/fixtures/cjs-exports-object/cycle-replaced.cjs`);
 
