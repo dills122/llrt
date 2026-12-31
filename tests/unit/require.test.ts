@@ -221,6 +221,12 @@ it("should be able to add properties to frozen exports", () => {
   expect(mod).toEqual({ a: 1, b: 2 });
 });
 
+it("should keep the methods of Object.prototype on exports without a prototype", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/null-prototype.cjs`);
+
+  expect(mod.hasOwnProperty("a")).toBe(true);
+});
+
 it("should return both cjs and es module exports", () => {
   const mod = _require(`${CWD}/fixtures/cjs-exports-object/mixed.js`);
 

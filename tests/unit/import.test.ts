@@ -53,6 +53,14 @@ describe("import", () => {
     ).toEqual(true);
   });
 
+  it("should import an instance with a default method", async () => {
+    const { default: settings } = await import(
+      `${CWD}/fixtures/cjs-exports-object/default-method.cjs`
+    );
+
+    expect(settings.port).toBe(8080);
+  });
+
   it("regression testing for issue #1492", async () => {
     await import(`${CWD}/fixtures/test1492/index.js`);
   });

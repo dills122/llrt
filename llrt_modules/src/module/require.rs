@@ -155,8 +155,11 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
             let is_extensible =
                 unsafe { qjs::JS_IsExtensible(ctx.as_raw().as_ptr(), exports.as_raw()) } == 1;
 
-            // CommonJS code is strict here, adding properties to frozen exports would throw
-            if !is_required && !has_named_exports && is_extensible {
+            let has_prototype = exports.get_prototype().is_some();
+
+            // CommonJS code is strict here, adding properties to frozen exports would throw. Code
+            // can also use the methods of `Object.prototype` on exports without a prototype.
+            if !is_required && !has_named_exports && is_extensible && has_prototype {
                 state.unused_placeholders.push(obj);
                 state.cache.insert(import_name, exports_obj.clone());
                 return Ok(exports_obj);
