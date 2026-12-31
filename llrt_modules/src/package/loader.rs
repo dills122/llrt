@@ -151,7 +151,7 @@ fn append_named_exports(module: &mut String, keys: &[String]) {
     let mut itoa_buffer = itoa::Buffer::new();
     let mut exports = String::from(";export{");
 
-    // Names of only digits are not exported, a large array or buffer would take seconds to import
+    // Names of only digits are skipped, large arrays and buffers would have too many exports
     let is_index = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
     let named_keys = keys
         .iter()
