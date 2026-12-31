@@ -212,3 +212,10 @@ it("should normalize paths before resolving cyclic requires", () => {
   expect(request.cycle).toBe(request);
   expect(request.done).toBe(true);
 });
+
+it("should load a module again if a timer throws while it is loading", () => {
+  const load = () => _require(`${CWD}/fixtures/timer-throw.mjs`);
+
+  expect(load).toThrow("Timer");
+  expect(load().loaded).toBe(true);
+});

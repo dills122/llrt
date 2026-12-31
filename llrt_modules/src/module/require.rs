@@ -119,7 +119,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
         }
 
         if deadline < Instant::now() {
-            poll_timers(rt, &mut executing_timers, None, Some(&mut deadline))?;
+            if let Err(err) = poll_timers(rt, &mut executing_timers, None, Some(&mut deadline)) {
+                break Err(err);
+            }
         }
 
         if let Err(err) = ctx.drain_jobs() {
