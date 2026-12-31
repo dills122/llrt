@@ -19,7 +19,7 @@ use rquickjs::{
     loader::{ImportAttributes, Resolver},
     Ctx, Error, Function, Result,
 };
-use simd_json::{derived::ValueObjectAccessAsScalar, BorrowedValue};
+use simd_json::{derived::ValueObjectAccessAsScalar, prelude::ValueObjectAccess, BorrowedValue};
 use tracing::trace;
 
 use crate::modules::path;
@@ -697,11 +697,8 @@ fn load_package_exports<'a>(
         return Ok(sub_module.into());
     }
 
-    let (module_path, resolve_path, is_cjs) = package_exports_resolve(&package_json, name, is_esm)?;
-    let module_path = resolve_path.unwrap_or_else(|| module_path.to_string());
-    let module_path = to_abs_path(correct_extensions(
-        [dir, "/", scope, "/", &module_path].concat(),
-    ))?;
+    let package_dir = [dir, "/", scope, "/"].concat();
+    let (module_path, is_cjs) = resolve_package_file(&package_json, &package_dir, name, is_esm)?;
 
     if is_cjs && is_esm {
         return Ok([CJS_LOADER_PREFIX, &module_path].concat().into());
@@ -754,12 +751,10 @@ fn load_package_self(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<
     //    "." + X.slice("name".length), `package.json` "exports", ["node", "require"])
     //    <a href="esm.md#resolver-algorithm-specification">defined in the ESM resolver</a>.
     // 6. RESOLVE_ESM_MATCH(MATCH)
-    if let Ok((path, resolve_path, _)) = package_exports_resolve(&package_json, name, is_esm) {
-        let path = resolve_path.unwrap_or_else(|| path.to_string());
+    let dir = package_json_path.trim_end_matches("package.json");
+    if let Ok((path, _)) = resolve_package_file(&package_json, dir, name, is_esm) {
         trace!("|  load_package_self(2.c): {}", path);
-        let dir = package_json_path.trim_end_matches("package.json");
-        let module_path = correct_extensions([dir, &path].concat());
-        return Ok(Some(module_path.into()));
+        return Ok(Some(path.into()));
     }
 
     Ok(None)
@@ -770,6 +765,72 @@ fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
         (&x[pos + 1..], &x[..pos], false)
     } else {
         (".", x, true)
+    }
+}
+
+fn resolve_package_file(
+    package_json: &BorrowedValue<'_>,
+    package_dir: &str,
+    modules_name: &str,
+    is_esm: bool,
+) -> Result<(Cow<'static, str>, bool)> {
+    let (path, resolve_path, is_cjs) = package_exports_resolve(package_json, modules_name, is_esm)?;
+    let path = resolve_path.as_deref().unwrap_or(path);
+    let path = to_abs_path(correct_extensions([package_dir, path].concat()))?;
+
+    // Packages that already resolve must keep their entry, nested exports can be another build
+    if !Path::new(&*path).is_file() {
+        if let Some(target) = nested_exports_resolve(package_json, modules_name, is_esm) {
+            let is_cjs = get_string_field(package_json, "type") != Some("module")
+                && !target.ends_with(".mjs");
+            let target = to_abs_path(correct_extensions([package_dir, &target].concat()))?;
+            if Path::new(&*target).is_file() {
+                return Ok((target, is_cjs));
+            }
+        }
+    }
+
+    Ok((path, is_cjs))
+}
+
+// Resolves exports that are a string, an array or conditions of any depth
+fn nested_exports_resolve(
+    package_json: &BorrowedValue<'_>,
+    modules_name: &str,
+    is_esm: bool,
+) -> Option<String> {
+    let exports = package_json.get("exports")?;
+    let conditions = [
+        LLRT_PLATFORM.as_str(),
+        if is_esm { "import" } else { "require" },
+        "default",
+    ];
+
+    if modules_name == "." {
+        let target = exports.get(".").unwrap_or(exports);
+        return resolve_exports_target(target, &conditions).map(String::from);
+    }
+    if let Some(target) = exports.get(["./", modules_name].concat().as_str()) {
+        return resolve_exports_target(target, &conditions).map(String::from);
+    }
+    let (scope, name) = modules_name.rsplit_once('/')?;
+    let target = exports.get(["./", scope, "/*"].concat().as_str())?;
+    resolve_exports_target(target, &conditions).map(|target| replace_star(target, name))
+}
+
+fn resolve_exports_target<'a>(
+    target: &'a BorrowedValue<'a>,
+    conditions: &[&str],
+) -> Option<&'a str> {
+    match target {
+        BorrowedValue::String(path) => Some(path.as_ref()),
+        BorrowedValue::Array(targets) => targets
+            .iter()
+            .find_map(|target| resolve_exports_target(target, conditions)),
+        BorrowedValue::Object(targets) => conditions
+            .iter()
+            .find_map(|condition| resolve_exports_target(targets.get(*condition)?, conditions)),
+        _ => None,
     }
 }
 
@@ -1001,7 +1062,9 @@ fn correct_extensions<'a>(x: String) -> Cow<'a, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_package_exports, package_exports_resolve, CJS_LOADER_PREFIX};
+    use super::{
+        load_package_exports, nested_exports_resolve, package_exports_resolve, CJS_LOADER_PREFIX,
+    };
 
     #[test]
     fn package_subpath_with_extension_resolves_to_existing_file() {
@@ -1052,6 +1115,76 @@ mod tests {
 
     #[cfg(windows)]
     use super::{path, to_abs_path};
+
+    #[test]
+    fn nested_exports_resolve_targets() {
+        for (exports, name) in [
+            (r#""./lib.js""#, "."),
+            (r#"{".":"./lib.js"}"#, "."),
+            (r#"{"types":"./lib.d.ts","default":"./lib.js"}"#, "."),
+            (r#"[{"unknown":"./unknown.js"},"./lib.js"]"#, "."),
+            (
+                r#"{".":{"import":{"types":"./lib.d.ts","default":"./lib.js"}}}"#,
+                ".",
+            ),
+            (
+                r#"{"default":"./default.js","browser":{"import":"./lib.js"}}"#,
+                ".",
+            ),
+            (r#"{"./feature":"./lib.js"}"#, "feature"),
+            (r#"{"./features/*":"./*.js"}"#, "features/lib"),
+        ] {
+            let mut json = [r#"{"exports":"#, exports, "}"].concat().into_bytes();
+            let json = simd_json::to_borrowed_value(&mut json).unwrap();
+            let target = nested_exports_resolve(&json, name, true);
+            assert_eq!(target.as_deref(), Some("./lib.js"), "{exports}");
+        }
+    }
+
+    #[test]
+    fn nested_exports_are_used_if_the_entry_does_not_exist() {
+        let root = std::env::temp_dir().join(format!("llrt-nested-exports-{}", std::process::id()));
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+
+        for (name, package_json, file, is_cjs) in [
+            (
+                "entry",
+                r#"{"main":"./main","exports":"./lib.js"}"#,
+                "main.js",
+                true,
+            ),
+            (
+                "cjs",
+                r#"{"main":"./missing.js","exports":"./lib.js"}"#,
+                "lib.js",
+                true,
+            ),
+            (
+                "esm",
+                r#"{"type":"module","exports":"./lib.js"}"#,
+                "lib.js",
+                false,
+            ),
+            ("mjs", r#"{"exports":["./lib.mjs"]}"#, "lib.mjs", false),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), package_json).unwrap();
+            for file in ["main.js", "lib.js", "lib.mjs"] {
+                std::fs::write(dir.join(file), "").unwrap();
+            }
+
+            let path = dir.join(file).to_string_lossy().replace('\\', "/");
+            let prefix = if is_cjs { CJS_LOADER_PREFIX } else { "" };
+            let resolved = context
+                .with(|ctx| load_package_exports(&ctx, name, root.to_str().unwrap(), true))
+                .unwrap();
+            assert_eq!(resolved, [prefix, &path].concat());
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn module_field_resolves_as_esm() {
