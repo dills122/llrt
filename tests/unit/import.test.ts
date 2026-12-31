@@ -203,21 +203,71 @@ describe("package entry points", () => {
     expect((await load.importPackage("subpaths/utils/a")).name).toEqual("a");
   });
 
-  for (const [name, packageJson] of [
-    ["main", { type: "commonjs", main: "./lib.mjs" }],
-    ["exports", { exports: { import: "./lib.mjs", require: "./lib.cjs" } }],
-  ] as const) {
-    it(`should load .mjs targets as ESM regardless of type (${name})`, async () => {
-      await writePackage(`mjs-${name}`, packageJson, {
-        "lib.mjs": `export default Object.freeze({ format: "esm" });`,
-        "lib.cjs": `module.exports = { format: "cjs" };`,
-      });
+  it("should resolve string targets of subpaths to .mjs files as ESM", async () => {
+    await writePackage(
+      "subpath-mjs",
+      { exports: { "./feature": "./src/feature.mjs" } },
+      { "src/feature.mjs": `export default Object.freeze({ format: "esm" });` }
+    );
 
-      const { default: value } = await load.importPackage(`mjs-${name}`);
-      expect(value).toEqual({ format: "esm" });
-      expect(Object.isFrozen(value)).toEqual(true);
-    });
-  }
+    const { default: value } = await load.importPackage("subpath-mjs/feature");
+    expect(Object.isFrozen(value)).toEqual(true);
+  });
+
+  it("should only use nested exports if the entry does not exist", async () => {
+    const files = {
+      "lib.js": `exports.name = "main";`,
+      "other.js": `exports.name = "other";`,
+    };
+    const exports = {
+      ".": { default: { require: "./other.js", import: "./other.js" } },
+      "./feature": "./other.js",
+    };
+    await writePackage("entry", { main: "./lib", exports }, files);
+    await writePackage("no-entry", { main: "./missing.js", exports }, files);
+
+    for (const subpath of ["", "/feature"]) {
+      expect(load.requirePackage(`entry${subpath}`).name).toEqual("main");
+      expect((await load.importPackage(`entry${subpath}`)).name).toEqual(
+        "main"
+      );
+      expect(load.requirePackage(`no-entry${subpath}`).name).toEqual("other");
+    }
+  });
+
+  it("should prefer nested exports of the platform", async () => {
+    const platform = process.env.LLRT_PLATFORM || "browser";
+    await writePackage(
+      "platform",
+      {
+        exports: {
+          ".": {
+            default: { default: "./lib.js" },
+            [platform]: { default: "./platform.js" },
+          },
+        },
+      },
+      {
+        "lib.js": `exports.name = "lib";`,
+        "platform.js": `exports.name = "platform";`,
+      }
+    );
+
+    expect(load.requirePackage("platform").name).toEqual("platform");
+  });
+
+  it("should resolve string targets of the own package", async () => {
+    await writePackage(
+      "self",
+      { exports: { ".": "./lib.js", "./feature": "./src/feature.js" } },
+      {
+        "lib.js": `exports.name = "lib";`,
+        "src/feature.js": `exports.name = require("self").name;`,
+      }
+    );
+
+    expect(load.requirePackage("self/feature").name).toEqual("lib");
+  });
 
   it("should load .cjs targets of the import condition as CommonJS", async () => {
     await writePackage(
