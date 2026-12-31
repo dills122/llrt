@@ -697,8 +697,21 @@ fn load_package_exports<'a>(
         return Ok(sub_module.into());
     }
 
-    let package_dir = [dir, "/", scope, "/"].concat();
-    let (module_path, is_cjs) = resolve_package_file(&package_json, &package_dir, name, is_esm)?;
+    let (module_path, resolve_path, mut is_cjs) =
+        package_exports_resolve(&package_json, name, is_esm)?;
+    let module_path = resolve_path.unwrap_or_else(|| module_path.to_string());
+    let mut module_path = to_abs_path(correct_extensions(
+        [dir, "/", scope, "/", &module_path].concat(),
+    ))?;
+
+    // Packages that already resolve must keep their entry, nested exports can be another build
+    if !Path::new(&*module_path).is_file() {
+        if let Some(target) = nested_exports_resolve(&package_json, name, is_esm) {
+            module_path = to_abs_path([dir, "/", scope, "/", &target].concat().into())?;
+            is_cjs = get_string_field(&package_json, "type") != Some("module")
+                && !target.ends_with(".mjs");
+        }
+    }
 
     if is_cjs && is_esm {
         return Ok([CJS_LOADER_PREFIX, &module_path].concat().into());
@@ -751,10 +764,12 @@ fn load_package_self(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<
     //    "." + X.slice("name".length), `package.json` "exports", ["node", "require"])
     //    <a href="esm.md#resolver-algorithm-specification">defined in the ESM resolver</a>.
     // 6. RESOLVE_ESM_MATCH(MATCH)
-    let dir = package_json_path.trim_end_matches("package.json");
-    if let Ok((path, _)) = resolve_package_file(&package_json, dir, name, is_esm) {
+    if let Ok((path, resolve_path, _)) = package_exports_resolve(&package_json, name, is_esm) {
+        let path = resolve_path.unwrap_or_else(|| path.to_string());
         trace!("|  load_package_self(2.c): {}", path);
-        return Ok(Some(path.into()));
+        let dir = package_json_path.trim_end_matches("package.json");
+        let module_path = correct_extensions([dir, &path].concat());
+        return Ok(Some(module_path.into()));
     }
 
     Ok(None)
@@ -768,69 +783,57 @@ fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
     }
 }
 
-fn resolve_package_file(
-    package_json: &BorrowedValue<'_>,
-    package_dir: &str,
-    modules_name: &str,
-    is_esm: bool,
-) -> Result<(Cow<'static, str>, bool)> {
-    let (path, resolve_path, is_cjs) = package_exports_resolve(package_json, modules_name, is_esm)?;
-    let path = resolve_path.as_deref().unwrap_or(path);
-    let path = to_abs_path(correct_extensions([package_dir, path].concat()))?;
-
-    // Packages that already resolve must keep their entry, nested exports can be another build
-    if !Path::new(&*path).is_file() {
-        if let Some(target) = nested_exports_resolve(package_json, modules_name, is_esm) {
-            let is_cjs = get_string_field(package_json, "type") != Some("module")
-                && !target.ends_with(".mjs");
-            let target = to_abs_path(correct_extensions([package_dir, &target].concat()))?;
-            if Path::new(&*target).is_file() {
-                return Ok((target, is_cjs));
-            }
-        }
-    }
-
-    Ok((path, is_cjs))
-}
-
 // Resolves exports that are a string, an array or conditions of any depth
 fn nested_exports_resolve(
     package_json: &BorrowedValue<'_>,
     modules_name: &str,
     is_esm: bool,
 ) -> Option<String> {
+    let ident = if is_esm { "import" } else { "require" };
+    let conditions = [LLRT_PLATFORM.as_str(), ident, "default"];
     let exports = package_json.get("exports")?;
-    let conditions = [
-        LLRT_PLATFORM.as_str(),
-        if is_esm { "import" } else { "require" },
-        "default",
-    ];
 
     if modules_name == "." {
         let target = exports.get(".").unwrap_or(exports);
-        return resolve_exports_target(target, &conditions).map(String::from);
+        return package_target_resolve(target, &conditions)?.map(String::from);
     }
-    if let Some(target) = exports.get(["./", modules_name].concat().as_str()) {
-        return resolve_exports_target(target, &conditions).map(String::from);
+
+    let modules_name = ["./", modules_name].concat();
+    if let Some(target) = exports.get(modules_name.as_str()) {
+        return package_target_resolve(target, &conditions)?.map(String::from);
     }
-    let (scope, name) = modules_name.rsplit_once('/')?;
-    let target = exports.get(["./", scope, "/*"].concat().as_str())?;
-    resolve_exports_target(target, &conditions).map(|target| replace_star(target, name))
+
+    let BorrowedValue::Object(exports) = exports else {
+        return None;
+    };
+    let (_, name, target) = exports
+        .iter()
+        .filter_map(|(pattern, target)| {
+            let (start, end) = pattern.split_once('*')?;
+            let name = modules_name.strip_prefix(start)?.strip_suffix(end)?;
+            Some(((start.len(), pattern.len()), name, target))
+        })
+        .max_by_key(|(length, _, _)| *length)?;
+    package_target_resolve(target, &conditions)?.map(|target| replace_star(target, name))
 }
 
-fn resolve_exports_target<'a>(
+// Implementation equivalent to PACKAGE_TARGET_RESOLVE
+// Returns `None` if no condition matches and `Some(None)` if the target is disabled or invalid
+fn package_target_resolve<'a>(
     target: &'a BorrowedValue<'a>,
     conditions: &[&str],
-) -> Option<&'a str> {
+) -> Option<Option<&'a str>> {
     match target {
-        BorrowedValue::String(path) => Some(path.as_ref()),
-        BorrowedValue::Array(targets) => targets
+        BorrowedValue::String(path) => Some(path.starts_with("./").then_some(path.as_ref())),
+        BorrowedValue::Object(targets) => targets
             .iter()
-            .find_map(|target| resolve_exports_target(target, conditions)),
-        BorrowedValue::Object(targets) => conditions
+            .filter(|(condition, _)| conditions.contains(&condition.as_ref()))
+            .find_map(|(_, target)| package_target_resolve(target, conditions)),
+        BorrowedValue::Array(targets) if !targets.is_empty() => targets
             .iter()
-            .find_map(|condition| resolve_exports_target(targets.get(*condition)?, conditions)),
-        _ => None,
+            .filter_map(|target| package_target_resolve(target, conditions))
+            .reduce(|resolved, target| resolved.or(target)),
+        _ => Some(None),
     }
 }
 
@@ -1118,26 +1121,63 @@ mod tests {
 
     #[test]
     fn nested_exports_resolve_targets() {
-        for (exports, name) in [
-            (r#""./lib.js""#, "."),
-            (r#"{".":"./lib.js"}"#, "."),
-            (r#"{"types":"./lib.d.ts","default":"./lib.js"}"#, "."),
-            (r#"[{"unknown":"./unknown.js"},"./lib.js"]"#, "."),
+        for (exports, name, expected) in [
+            (r#""./a.js""#, ".", Some("./a.js")),
+            (r#"{".":"./a.js"}"#, ".", Some("./a.js")),
             (
-                r#"{".":{"import":{"types":"./lib.d.ts","default":"./lib.js"}}}"#,
+                r#"{"types":"./a.d.ts","default":"./a.js"}"#,
                 ".",
+                Some("./a.js"),
             ),
             (
-                r#"{"default":"./default.js","browser":{"import":"./lib.js"}}"#,
+                r#"[{"types":"./a.d.ts"},"a.js","./a.js"]"#,
                 ".",
+                Some("./a.js"),
             ),
-            (r#"{"./feature":"./lib.js"}"#, "feature"),
-            (r#"{"./features/*":"./*.js"}"#, "features/lib"),
+            (
+                r#"{".":{"import":{"default":"./a.js"}}}"#,
+                ".",
+                Some("./a.js"),
+            ),
+            // The first condition that matches is used
+            (
+                r#"{"import":"./a.js","browser":"./b.js","node":"./b.js"}"#,
+                ".",
+                Some("./a.js"),
+            ),
+            (
+                r#"{"browser":"./a.js","node":"./a.js","import":"./b.js"}"#,
+                ".",
+                Some("./a.js"),
+            ),
+            (
+                r#"{"import":{"types":"./a.d.ts"},"default":"./a.js"}"#,
+                ".",
+                Some("./a.js"),
+            ),
+            (
+                r#"{"import":[{"types":"./a.d.ts"}],"default":"./a.js"}"#,
+                ".",
+                Some("./a.js"),
+            ),
+            // Disabled targets
+            (r#"{"import":null,"default":"./a.js"}"#, ".", None),
+            (r#"{"./a":null,"./*":"./*.js"}"#, "a", None),
+            (r#"{"./*":"./*.js","./lib/*":null}"#, "lib/a", None),
+            // Subpaths
+            (r#"{"./feature":"./a.js"}"#, "feature", Some("./a.js")),
+            (r#"{"./*":"./*.js"}"#, "lib/a", Some("./lib/a.js")),
+            (
+                r#"{"./*":"./b.js","./lib/*.js":"./*.js"}"#,
+                "lib/a.js",
+                Some("./a.js"),
+            ),
+            (r#"{".":"./a.js"}"#, "feature", None),
         ] {
             let mut json = [r#"{"exports":"#, exports, "}"].concat().into_bytes();
             let json = simd_json::to_borrowed_value(&mut json).unwrap();
             let target = nested_exports_resolve(&json, name, true);
-            assert_eq!(target.as_deref(), Some("./lib.js"), "{exports}");
+            assert_eq!(target.as_deref(), expected, "{exports}");
         }
     }
 
@@ -1171,9 +1211,7 @@ mod tests {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("package.json"), package_json).unwrap();
-            for file in ["main.js", "lib.js", "lib.mjs"] {
-                std::fs::write(dir.join(file), "").unwrap();
-            }
+            std::fs::write(dir.join("main.js"), "").unwrap();
 
             let path = dir.join(file).to_string_lossy().replace('\\', "/");
             let prefix = if is_cjs { CJS_LOADER_PREFIX } else { "" };
