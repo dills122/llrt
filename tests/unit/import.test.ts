@@ -53,6 +53,44 @@ describe("import", () => {
     ).toEqual(true);
   });
 
+  it("should import a cjs module with nullish exports", async () => {
+    const nullModule = await import(`${CWD}/fixtures/cjs-exports/null.cjs`);
+    const undefinedModule = await import(
+      `${CWD}/fixtures/cjs-exports/undefined.cjs`
+    );
+
+    expect(nullModule.default).toBeNull();
+    expect(undefinedModule.default).toBeUndefined();
+  });
+
+  it("should import a cjs module with export names that are not identifiers", async () => {
+    const { default: exported, ...named } = await import(
+      `${CWD}/fixtures/cjs-exports/non-identifier-names.cjs`
+    );
+
+    expect(named).toEqual(exported);
+  });
+
+  it("should import a cjs module with export names used by the cjs wrapper", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/wrapper-names.cjs`);
+
+    expect(mod.value).toBe(1);
+    expect(mod.e0).toBe(2);
+  });
+
+  it("should import the whole cjs module when its default property is falsy", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/falsy-default.cjs`);
+
+    expect(mod.default).toEqual({ default: 0, named: 1 });
+    expect(mod.named).toBe(1);
+  });
+
+  it("should read the default property of a cjs module before named exports", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/getter-order.cjs`);
+
+    expect(mod.reads).toEqual(["default", "named"]);
+  });
+
   it("regression testing for issue #1492", async () => {
     await import(`${CWD}/fixtures/test1492/index.js`);
   });

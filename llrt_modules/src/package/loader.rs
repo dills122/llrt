@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, fs::File, io::Read};
 
-use llrt_json::escape::escape_json_string;
+use llrt_json::escape::{escape_json, escape_json_string};
 use llrt_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
@@ -25,7 +25,7 @@ impl PackageLoader {
         module.push_str("const value = require(\"");
 
         module.push_str(name);
-        module.push_str("\");export default value.default||value;");
+        module.push_str("\");export default value?.default||value;");
         if let Some(obj) = export_object.as_object() {
             let keys: Result<Vec<String>> = obj.keys().collect();
             let keys = keys?;
@@ -145,27 +145,28 @@ impl Loader for PackageLoader {
 }
 
 fn append_named_exports(module: &mut String, keys: &[String]) {
-    let named_keys = keys
-        .iter()
-        .filter(|key| key.as_str() != "default")
-        .collect::<Vec<_>>();
+    let mut itoa_buffer = itoa::Buffer::new();
+    let mut exports = String::from(";export{");
 
-    if named_keys.is_empty() {
-        return;
+    let named_keys = keys.iter().filter(|key| key.as_str() != "default");
+    for (index, key) in named_keys.enumerate() {
+        module.push_str(if index == 0 { "const e" } else { ",e" });
+        let index = itoa_buffer.format(index);
+        let name = escape_json(key.as_bytes());
+
+        module.push_str(index);
+        module.push_str("=value[\"");
+        module.push_str(&name);
+        module.push_str("\"]");
+
+        exports.push('e');
+        exports.push_str(index);
+        exports.push_str(" as\"");
+        exports.push_str(&name);
+        exports.push_str("\",");
     }
 
-    module.push_str("const{");
-    for key in &named_keys {
-        module.push_str(key);
-        module.push(',');
-    }
-    module.truncate(module.len() - 1);
-    module.push_str("}=value;export{");
-    for key in named_keys {
-        module.push_str(key);
-        module.push(',');
-    }
-    module.truncate(module.len() - 1);
+    module.push_str(&exports);
     module.push_str("};");
 }
 
@@ -176,7 +177,7 @@ mod tests {
     #[test]
     fn cjs_module_with_only_default_export_has_valid_syntax() {
         let mut source =
-            String::from("const value = require(\"pkg\");export default value.default||value;");
+            String::from("const value = require(\"pkg\");export default value?.default||value;");
         append_named_exports(&mut source, &["default".to_string()]);
 
         let runtime = rquickjs::Runtime::new().unwrap();
