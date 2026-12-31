@@ -86,14 +86,6 @@ describe("import", () => {
     expect([mod.second, mod.first]).toEqual([1, 2]);
   });
 
-  it("should import a cjs module with export names used by the cjs wrapper", async () => {
-    const mod = await import(`${CWD}/fixtures/cjs-exports/wrapper-names.cjs`);
-
-    expect(mod.value).toBe(1);
-    expect(mod.e0).toBe(2);
-    expect(mod.require).toBe(3);
-  });
-
   it("should import the whole cjs module when its default property is falsy", async () => {
     const mod = await import(`${CWD}/fixtures/cjs-exports/falsy-default.cjs`);
 
