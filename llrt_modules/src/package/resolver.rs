@@ -811,7 +811,7 @@ fn nested_exports_resolve(
         .filter_map(|(pattern, target)| {
             let (start, end) = pattern.split_once('*')?;
             let name = modules_name.strip_prefix(start)?.strip_suffix(end)?;
-            Some(((start.len(), pattern.len()), name, target))
+            (!name.is_empty()).then_some(((start.len(), pattern.len()), name, target))
         })
         .max_by_key(|(length, _, _)| *length)?;
     package_target_resolve(target, &conditions)?.map(|target| replace_star(target, name))
@@ -1171,6 +1171,12 @@ mod tests {
                 r#"{"./*":"./b.js","./lib/*.js":"./*.js"}"#,
                 "lib/a.js",
                 Some("./a.js"),
+            ),
+            // The star has to match at least one character
+            (
+                r#"{"./a*":"./b.js","./*":"./*/c.js"}"#,
+                "a",
+                Some("./a/c.js"),
             ),
             (r#"{".":"./a.js"}"#, "feature", None),
         ] {
