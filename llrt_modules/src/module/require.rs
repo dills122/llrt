@@ -4,8 +4,15 @@ use std::{cell::RefCell, collections::HashSet, fs, rc::Rc};
 
 use llrt_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use llrt_json::parse::json_parse;
-use llrt_utils::{ctx::CtxExt, io::BYTECODE_FILE_EXT, provider::ProviderType};
-use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Function, Module, Object, Result, Type, Value};
+use llrt_utils::{
+    ctx::CtxExt,
+    io::BYTECODE_FILE_EXT,
+    primordials::{BasePrimordials, Primordial},
+    provider::ProviderType,
+};
+use rquickjs::{
+    atom::PredefinedAtom, qjs, Ctx, Filter, Function, Module, Object, Result, Type, Value,
+};
 use tokio::time::Instant;
 use tracing::trace;
 
@@ -84,19 +91,22 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
         return Ok(json);
     }
 
-    // Cyclic requires get the current exports
-    if state.progress.contains(&import_name) {
-        return Ok(state.exports[&import_name].clone());
+    let current_exports = state.exports.get(&import_name).cloned();
+    if let Some((obj, is_required)) = state.progress.get_mut(&import_name) {
+        if let Some(exports) = current_exports.filter(|exports| !is_plain_object(exports, obj)) {
+            return Ok(exports);
+        }
+        *is_required = true;
+        let value = obj.clone().into_value();
+        return Ok(value);
     }
 
     trace!("Require: {}", import_specifier);
 
     let obj = Object::new(ctx.clone())?;
-    state.progress.insert(import_name.clone());
     state
-        .exports
-        .entry(import_name.clone())
-        .or_insert_with(|| obj.clone().into_value());
+        .progress
+        .insert(import_name.clone(), (obj.clone(), false));
     drop(state);
 
     let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
@@ -130,19 +140,70 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
     let mut state = binding.borrow_mut();
 
-    state.progress.remove(&import_name);
+    let exports_obj = state.exports.get(&import_name).cloned();
+
+    let is_required = state
+        .progress
+        .remove(&import_name)
+        .is_some_and(|(_, is_required)| is_required);
+
     let imported_object = import_result?;
 
-    let exports = state.exports[&import_name].clone();
-    if exports.type_of() != Type::Object {
-        //we have explicitly set it
-        state.cache.insert(import_name, exports.clone());
-        return Ok(exports);
+    if let Some(exports_obj) = exports_obj {
+        if exports_obj.type_of() == Type::Object {
+            if state
+                .progress
+                .values()
+                .any(|(progress, _)| exports_obj == progress.clone().into_value())
+            {
+                state.cache.insert(import_name, exports_obj.clone());
+                return Ok(exports_obj);
+            }
+
+            let exports = unsafe { exports_obj.as_object().unwrap_unchecked() };
+            let has_named_exports = imported_object.keys::<Value>().next().is_some();
+
+            // CommonJS code is strict here, it would throw when it adds properties to frozen exports
+            let is_extensible =
+                unsafe { qjs::JS_IsExtensible(ctx.as_raw().as_ptr(), exports.as_raw()) } == 1;
+
+            if !is_required && !has_named_exports && is_extensible {
+                state.cache.insert(import_name, exports_obj.clone());
+                return Ok(exports_obj);
+            }
+
+            // Getters and setters can call require
+            drop(state);
+
+            let primordials = BasePrimordials::get(&ctx)?;
+            let get_descriptor = primordials.function_get_own_property_descriptor.clone();
+            let define_property = primordials.function_define_property.clone();
+            let keys: Vec<Value> = exports
+                .own_keys(Filter::new().private().string().symbol())
+                .collect::<Result<_>>()?;
+            for key in keys {
+                let descriptor: Value = get_descriptor.call((exports.clone(), key.clone()))?;
+                define_property.call::<_, Value>((obj.clone(), key, descriptor))?;
+            }
+
+            if !has_named_exports && !is_plain_object(&exports_obj, &obj) {
+                binding
+                    .borrow_mut()
+                    .cache
+                    .insert(import_name, exports_obj.clone());
+                return Ok(exports_obj);
+            }
+        } else {
+            //we have explicitly set it
+            state.cache.insert(import_name, exports_obj.clone());
+            return Ok(exports_obj);
+        }
+    } else {
+        drop(state);
     }
 
-    // Setting named ES module exports below can call setters
-    drop(state);
-    let obj: Object = exports.get()?;
+    let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
+    let mut state = binding.borrow_mut();
 
     let props = imported_object.props::<String, Value>();
 
@@ -157,10 +218,7 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
                 }
             }
             let default_object = default_object.clone().into_value();
-            binding
-                .borrow_mut()
-                .cache
-                .insert(import_name, default_object.clone());
+            state.cache.insert(import_name, default_object.clone());
             return Ok(default_object);
         }
     }
@@ -172,9 +230,15 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let value = obj.into_value();
 
-    binding
-        .borrow_mut()
-        .cache
-        .insert(import_name, value.clone());
+    state.cache.insert(import_name, value.clone());
     Ok(value)
+}
+
+/// Functions and instances don't work when their properties are copied to the placeholder
+fn is_plain_object<'js>(exports: &Value<'js>, placeholder: &Object<'js>) -> bool {
+    exports.type_of() == Type::Object
+        && exports
+            .as_object()
+            .and_then(|exports| exports.get_prototype())
+            .is_none_or(|prototype| Some(prototype) == placeholder.get_prototype())
 }
