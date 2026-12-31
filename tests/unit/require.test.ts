@@ -189,6 +189,13 @@ it("regression testing for issue #1245", () => {
 });
 
 //create a test that spawns a subprocess and executes require.mjs from fixtures and captures stdout
+it("should throw every time a module that fails to load is required", () => {
+  const load = () => _require(`${CWD}/fixtures/throw.js`);
+
+  expect(load).toThrow();
+  expect(load).toThrow();
+});
+
 it("should handle blocking requires", async () => {
   const { code, stdout } = await spawnCapture(process.argv0, [
     `${CWD}/fixtures/require.mjs`,
@@ -204,4 +211,11 @@ it("should normalize paths before resolving cyclic requires", () => {
 
   expect(request.cycle).toBe(request);
   expect(request.done).toBe(true);
+});
+
+it("should load a module again if a timer throws while it is loading", () => {
+  const load = () => _require(`${CWD}/fixtures/timer-throw.mjs`);
+
+  expect(load).toThrow("Timer");
+  expect(load().loaded).toBe(true);
 });
