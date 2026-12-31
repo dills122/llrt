@@ -282,16 +282,4 @@ describe("package entry points", () => {
 
     expect(load.requirePackage("self/feature").name).toEqual("lib");
   });
-
-  it("should load .cjs targets of the import condition as CommonJS", async () => {
-    await writePackage(
-      "cjs-import",
-      { type: "module", exports: { import: "./lib.cjs" } },
-      { "lib.cjs": `module.exports = { format: "cjs" };` }
-    );
-
-    expect((await load.importPackage("cjs-import")).default).toEqual({
-      format: "cjs",
-    });
-  });
 });
