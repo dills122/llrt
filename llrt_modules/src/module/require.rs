@@ -154,7 +154,6 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
             let has_named_exports = imported_object.keys::<Value>().next().is_some();
             let is_extensible =
                 unsafe { qjs::JS_IsExtensible(ctx.as_raw().as_ptr(), exports.as_raw()) } == 1;
-
             let has_prototype = exports.get_prototype().is_some();
 
             // CommonJS code is strict here, adding properties to frozen exports would throw. Code
