@@ -61,6 +61,7 @@ describe("import", () => {
 
     expect(nullModule.default).toBeNull();
     expect(undefinedModule.default).toBeUndefined();
+    expect("default" in undefinedModule).toBe(true);
   });
 
   it("should import a cjs module with export names that are not identifiers", async () => {
@@ -76,6 +77,7 @@ describe("import", () => {
 
     expect(mod.value).toBe(1);
     expect(mod.e0).toBe(2);
+    expect(mod.require).toBe(3);
   });
 
   it("should import the whole cjs module when its default property is falsy", async () => {
@@ -85,10 +87,18 @@ describe("import", () => {
     expect(mod.named).toBe(1);
   });
 
-  it("should read the default property of a cjs module before named exports", async () => {
-    const mod = await import(`${CWD}/fixtures/cjs-exports/getter-order.cjs`);
+  it("should import the default property of a cjs module when it is truthy", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/default.cjs`);
 
-    expect(mod.reads).toEqual(["default", "named"]);
+    expect(mod.default).toBe("default");
+    expect(mod.named).toBe(1);
+  });
+
+  it("should not import the indexes of a cjs array as named exports", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/array.cjs`);
+
+    expect(Object.keys(mod)).toEqual(["default", "named"]);
+    expect(mod.default[1]).toBe("b");
   });
 
   it("regression testing for issue #1492", async () => {
