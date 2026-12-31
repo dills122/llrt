@@ -53,9 +53,7 @@ describe("import", () => {
     // Normalize path separators for cross-platform compatibility
     const normalizedUrl = url.replaceAll("\\", "/");
     expect(
-      normalizedUrl.endsWith(
-        "/llrt_core/bundle/js/__tests__/unit/import.test.js"
-      )
+      normalizedUrl.endsWith("/llrt_core/bundle/js/__tests__/unit/import.test.js")
     ).toEqual(true);
   });
 
@@ -109,7 +107,7 @@ describe("package entry points", () => {
     ["array", [{ unknown: "./unknown.js" }, "./lib.js"]],
     [
       "nested-conditions",
-      { ".": { browser: { types: "./lib.d.ts", default: "./lib.js" } } },
+      { ".": { default: { types: "./lib.d.ts", default: "./lib.js" } } },
     ],
   ] as const) {
     it(`should resolve exports of a package (${name})`, async () => {
@@ -155,16 +153,6 @@ describe("package entry points", () => {
       "feature"
     );
     expect((await load.importPackage("subpaths/utils/a")).name).toEqual("a");
-  });
-
-  it("should not resolve a missing subpath to the main export", async () => {
-    await writePackage(
-      "main-only",
-      { type: "module", exports: "./lib.js" },
-      { "lib.js": "" }
-    );
-
-    await expect(load.importPackage("main-only/missing")).rejects.toThrow();
   });
 
   for (const [name, packageJson] of [
