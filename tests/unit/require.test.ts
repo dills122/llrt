@@ -205,3 +205,62 @@ it("should normalize paths before resolving cyclic requires", () => {
   expect(request.cycle).toBe(request);
   expect(request.done).toBe(true);
 });
+
+it("should keep the prototype of exported objects", () => {
+  const counter = _require(`${CWD}/fixtures/cjs-exports-object/instance.cjs`);
+  const map = _require(`${CWD}/fixtures/cjs-exports-object/map.cjs`);
+
+  expect(counter.increment()).toBe(1);
+  expect(counter).toBeInstanceOf(counter.Counter);
+  expect(map.get("key")).toBe("value");
+});
+
+it("should return exports that are added after the module is loaded", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/late.cjs`);
+  mod.load();
+
+  expect(mod.value).toBe(1);
+});
+
+it("should return the current exports for cyclic requires", () => {
+  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-a.cjs`);
+
+  expect(a.b.keys).toEqual(["early"]);
+  expect(a.b.a).toBe(a);
+  expect(a.late).toBe(2);
+});
+
+it("should return reassigned exports for cyclic requires", () => {
+  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-function-a.cjs`);
+
+  expect(a.b.a).toBe(a);
+});
+
+it("should return exports that are first used after the module is loaded", () => {
+  const mod = _require(
+    `${CWD}/fixtures/cjs-exports-object/first-used-late.cjs`
+  );
+  (globalThis as any).loadLate();
+  delete (globalThis as any).loadLate;
+
+  expect(mod.value).toBe(1);
+});
+
+it("should return the exports object when a module requires itself", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/self.cjs`);
+
+  expect(mod.isSame).toBe(true);
+});
+
+it("should throw every time a module that fails to load is required", () => {
+  const load = () => _require(`${CWD}/fixtures/cjs-exports-object/throws.cjs`);
+
+  expect(load).toThrow("failed to load");
+  expect(load).toThrow("failed to load");
+});
+
+it("should add named ES module exports to the exports object", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/setter.js`);
+
+  expect(mod.received).toEqual([1, "object"]);
+});
