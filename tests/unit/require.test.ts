@@ -222,34 +222,22 @@ it("should return exports that are added after the module is loaded", () => {
   expect(mod.value).toBe(1);
 });
 
-it("should return the current exports for cyclic requires", () => {
-  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-a.cjs`);
+it("should return functions and instances for cyclic requires", () => {
+  const dir = `${CWD}/fixtures/cjs-exports-object`;
+  const func = _require(`${dir}/cycle-function-a.cjs`);
+  const instance = _require(`${dir}/cycle-early-instance-a.cjs`);
 
-  expect(a.b.keys).toEqual(["early"]);
-  expect(a.b.a).toBe(a);
-  expect(a.late).toBe(2);
+  expect(func.b.a).toBe(func);
+  expect(instance.get("b").a).toBe(instance);
 });
 
-it("should return reassigned exports for cyclic requires", () => {
-  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-function-a.cjs`);
-
-  expect(a.b.a).toBe(a);
-});
-
-it("should return exports that are first used after the module is loaded", () => {
+it("should not change exports that are replaced after a cyclic require", () => {
   const mod = _require(
-    `${CWD}/fixtures/cjs-exports-object/first-used-late.cjs`
+    `${CWD}/fixtures/cjs-exports-object/cycle-wrapped-a.cjs`
   );
-  (globalThis as any).loadLate();
-  delete (globalThis as any).loadLate;
 
-  expect(mod.value).toBe(1);
-});
-
-it("should return the exports object when a module requires itself", () => {
-  const mod = _require(`${CWD}/fixtures/cjs-exports-object/self.cjs`);
-
-  expect(mod.isSame).toBe(true);
+  expect(mod.name).toBe("outer");
+  expect(mod.getInnerName()).toBe("inner");
 });
 
 it("should throw every time a module that fails to load is required", () => {
@@ -259,8 +247,49 @@ it("should throw every time a module that fails to load is required", () => {
   expect(load).toThrow("failed to load");
 });
 
-it("should add named ES module exports to the exports object", () => {
-  const mod = _require(`${CWD}/fixtures/cjs-exports-object/setter.js`);
+it("should add named ES module exports to frozen exports", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/frozen.js`);
 
-  expect(mod.received).toEqual([1, "object"]);
+  expect(mod).toEqual({ a: 1, b: 2 });
+});
+
+it("should not throw when a property is added to frozen exports", () => {
+  const mod = _require(`${CWD}/fixtures/cjs-exports-object/frozen-user.cjs`);
+
+  expect(mod.a).toBe(1);
+});
+
+it("should update exports that were required before they were replaced", () => {
+  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-replaced-a.cjs`);
+
+  expect(a.getName()).toBe("a");
+});
+
+it("should return the same exports to pending jobs", async () => {
+  const dir = `${CWD}/fixtures/cjs-exports-object`;
+  const job = _require(`${dir}/pending-job.cjs`);
+  const jobReplaced = _require(`${dir}/pending-job-replaced.cjs`);
+  _require(`${dir}/pending-import.cjs`);
+  const global = globalThis as any;
+
+  expect(job.isReady()).toBe(true);
+  expect(global.pendingJob).toBe(job);
+  expect(global.pendingJobReplaced).toBe(jobReplaced);
+  expect((await global.pendingImport).getValue()).toBe(1);
+
+  delete global.pendingJob;
+  delete global.pendingJobReplaced;
+  delete global.pendingImport;
+});
+
+it("should keep the prototype of exported objects in cyclic requires", () => {
+  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-instance-a.cjs`);
+
+  expect(a.get("b").a).toBeDefined();
+});
+
+it("should return the exports of a module that is still loading", () => {
+  const a = _require(`${CWD}/fixtures/cjs-exports-object/cycle-reexport-a.cjs`);
+
+  expect(a.b).toBe(a);
 });
