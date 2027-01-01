@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { platform, tmpdir } from "node:os";
+import { join } from "node:path";
+
 const CWD = process.cwd();
 
 describe("import", () => {
@@ -51,6 +55,43 @@ describe("import", () => {
     expect(
       normalizedUrl.endsWith("/llrt_core/bundle/js/__tests__/unit/import.test.js")
     ).toEqual(true);
+  });
+
+  it("should import a cjs module with export names that are not identifiers", async () => {
+    const { default: exported, ...named } = await import(
+      `${CWD}/fixtures/cjs-exports/names.cjs`
+    );
+
+    expect(named).toEqual(exported);
+  });
+
+  it("should skip indexes and invalid unicode in export names of a cjs module", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/skipped-names.cjs`);
+
+    expect(Object.keys(mod)).toEqual(["default", "named"]);
+    expect(mod.default[1]).toBe("b");
+  });
+
+  it("should import a cjs module that exports null", async () => {
+    const mod = await import(`${CWD}/fixtures/cjs-exports/null.cjs`);
+
+    expect(mod.default).toBeNull();
+  });
+
+  it("should import a CommonJS module from a path that needs escaping", async () => {
+    // Windows does not allow these characters in file names
+    if (platform() === "win32") return;
+
+    const root = await mkdtemp(join(tmpdir(), "llrt-cjs-path-"));
+    for (const name of ['with"quote', "with\nnewline"]) {
+      await mkdir(join(root, name));
+      await writeFile(join(root, name, "dep.cjs"), "exports.answer = 42;");
+
+      const mod = await import(join(root, name, "dep.cjs"));
+
+      expect(mod.answer).toEqual(42);
+    }
+    await rm(root, { recursive: true });
   });
 
   it("regression testing for issue #1492", async () => {
