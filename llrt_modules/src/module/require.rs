@@ -6,11 +6,14 @@ use llrt_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use llrt_json::parse::json_parse;
 use llrt_utils::{
     ctx::CtxExt,
+    error::ErrorExtensions,
     io::BYTECODE_FILE_EXT,
     primordials::{BasePrimordials, Primordial},
     provider::ProviderType,
 };
-use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Filter, Function, Module, Object, Result, Value};
+use rquickjs::{
+    atom::PredefinedAtom, qjs, Ctx, Filter, Function, Module, Object, Promise, Result, Value,
+};
 use tokio::time::Instant;
 use tracing::trace;
 
@@ -89,6 +92,13 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
         return Ok(json);
     }
 
+    // A module that failed to load is not loaded again, it throws the same error
+    if let Some(error) = state.failed.get(import_name.as_ref()) {
+        let error = error.clone();
+        drop(state);
+        return Err(ctx.throw(error));
+    }
+
     if let Some(obj) = state.progress.get(&import_name) {
         let value = obj.clone().into_value();
         return Ok(value);
@@ -100,7 +110,14 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     state.progress.insert(import_name.clone(), obj.clone());
     drop(state);
 
-    let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
+    let import_promise = match start_import(&ctx, &import_specifier, &obj) {
+        Ok(import_promise) => import_promise,
+        Err(err) => {
+            let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
+            binding.borrow_mut().progress.remove(import_name.as_ref());
+            return Err(err);
+        },
+    };
 
     let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
 
@@ -108,16 +125,23 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let mut executing_timers = Vec::new();
 
-    // SAFETY: Since it checks in advance whether it is an Object type, we can always get a pointer to the object.
-    let uid = unsafe { qjs::JS_VALUE_GET_PTR(obj.as_object().unwrap().as_raw()) } as usize;
-    register_finalization_registry(&ctx, obj.clone().into_value(), uid)?;
-    invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
-
     let imported_object = loop {
-        if let Some(x) = import_promise.result::<Object>() {
-            break x?;
+        match import_promise.result::<Object>() {
+            Some(Ok(imported_object)) => break imported_object,
+            Some(Err(err)) => {
+                let error = err.into_value(&ctx)?;
+                let binding = ctx.userdata::<RefCell<RequireState>>().unwrap();
+                let mut state = binding.borrow_mut();
+                state.progress.remove(import_name.as_ref());
+                state.failed.insert(import_name, error.clone());
+                drop(state);
+                return Err(ctx.throw(error));
+            },
+            None => {},
         }
 
+        // A timer or a job that throws here does not mean that the module failed,
+        // it may still load, so it stays marked as loading
         if deadline < Instant::now() {
             poll_timers(rt, &mut executing_timers, None, Some(&mut deadline))?;
         }
@@ -198,4 +222,15 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     state.cache.insert(import_name, value.clone());
     Ok(value)
+}
+
+fn start_import<'js>(ctx: &Ctx<'js>, specifier: &str, obj: &Object<'js>) -> Result<Promise<'js>> {
+    let import_promise = Module::import(ctx, specifier.as_bytes())?;
+
+    // SAFETY: Since it checks in advance whether it is an Object type, we can always get a pointer to the object.
+    let uid = unsafe { qjs::JS_VALUE_GET_PTR(obj.as_object().unwrap().as_raw()) } as usize;
+    register_finalization_registry(ctx, obj.clone().into_value(), uid)?;
+    invoke_async_hook(ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
+
+    Ok(import_promise)
 }

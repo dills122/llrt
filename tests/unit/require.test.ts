@@ -205,3 +205,19 @@ it("should normalize paths before resolving cyclic requires", () => {
   expect(request.cycle).toBe(request);
   expect(request.done).toBe(true);
 });
+
+it("should throw every time a module that fails to load is required", () => {
+  const load = () => _require(`${CWD}/fixtures/throw.js`);
+
+  expect(load).toThrow();
+  expect(load).toThrow();
+});
+
+it("should throw the same error without loading the module again", async () => {
+  // Linking the modules of a failed import cycle a second time would abort
+  const { code, stdout } = await spawnCapture(process.argv0, [
+    `${CWD}/fixtures/require-failed/link.cjs`,
+  ]);
+  expect(stdout).toBe("2 true SyntaxError\n");
+  expect(code).toBe(0);
+});
