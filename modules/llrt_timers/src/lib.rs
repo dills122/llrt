@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use std::{
+    cell::RefCell,
     pin::{pin, Pin},
     ptr::NonNull,
     rc::Rc,
@@ -34,6 +35,9 @@ static RT_TIMER_STATE: Lazy<Mutex<Vec<RuntimeTimerState>>> = Lazy::new(|| Mutex:
 
 pub struct RuntimeTimerState {
     timers: Vec<Timeout>,
+    /// Timers that were due when another one threw. Only the event loop runs
+    /// them, as the error may not have been reported yet while `require` waits
+    deferred: Vec<Timeout>,
     rt: *mut qjs::JSRuntime,
     running: bool,
     deadline: Instant,
@@ -44,6 +48,7 @@ impl RuntimeTimerState {
         let deadline = Instant::now() + Duration::from_secs(86400 * 365 * 30);
         Self {
             timers: Default::default(),
+            deferred: Default::default(),
             rt,
             deadline,
             running: false,
@@ -53,6 +58,19 @@ impl RuntimeTimerState {
 }
 
 unsafe impl Send for RuntimeTimerState {}
+
+/// The timers cleared while due timers run. Those are no longer queued, so this
+/// is what keeps them from being scheduled again if one of them throws.
+#[derive(Default)]
+struct ClearedTimers {
+    /// How many batches of due timers are running, `require` can nest them
+    running: usize,
+    ids: Vec<usize>,
+}
+
+thread_local! {
+    static CLEARED_TIMERS: RefCell<ClearedTimers> = Default::default();
+}
 
 #[derive(Clone)]
 pub struct Timeout {
@@ -171,11 +189,18 @@ fn clear_timeout_interval(ctx: Ctx<'_>, id: Opt<Value>) -> Result<()> {
         let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
 
         let state = get_timer_state(&mut rt_timers, rt);
+        state.deferred.retain(|t| t.id != id);
         if let Some(timeout) = state.timers.iter_mut().find(|t| t.id == id) {
             let _ = timeout.callback.take();
             timeout.repeating = false;
             timeout.deadline = Instant::now() - Duration::from_secs(1);
             state.notify.notify_one()
+        } else {
+            CLEARED_TIMERS.with_borrow_mut(|cleared| {
+                if cleared.running > 0 {
+                    cleared.ids.push(id);
+                }
+            });
         }
     }
 
@@ -294,11 +319,13 @@ fn create_spawn_loop(
     Ok(())
 }
 
-pub struct ExecutingTimer(
-    Instant,
-    NonNull<qjs::JSContext>,
-    Persistent<Function<'static>>,
-);
+pub struct ExecutingTimer {
+    deadline: Instant,
+    raw_ctx: NonNull<qjs::JSContext>,
+    callback: Persistent<Function<'static>>,
+    id: usize,
+    repeating: bool,
+}
 
 unsafe impl Send for ExecutingTimer {}
 
@@ -315,6 +342,12 @@ pub fn poll_timers(
     let state = get_timer_state(&mut rt_timers, rt);
     let now = Instant::now();
 
+    // The event loop passes `sleep`, `require` does not
+    let is_event_loop = sleep.is_some();
+    if is_event_loop {
+        state.timers.append(&mut state.deferred);
+    }
+
     let mut had_items = false;
     let mut lowest = now + FAR_FUTURE;
     state.timers.retain_mut(|timeout| {
@@ -323,14 +356,26 @@ pub fn poll_timers(
             let ctx = timeout.raw_ctx;
             if let Some(cb) = timeout.callback.take() {
                 if !timeout.repeating {
-                    call_vec.push(Some(ExecutingTimer(timeout.deadline, ctx, cb)));
+                    call_vec.push(Some(ExecutingTimer {
+                        deadline: timeout.deadline,
+                        raw_ctx: ctx,
+                        callback: cb,
+                        id: timeout.id,
+                        repeating: false,
+                    }));
                     return false;
                 }
                 timeout.deadline = now + Duration::from_millis(timeout.interval);
                 if timeout.deadline < lowest {
                     lowest = timeout.deadline;
                 }
-                call_vec.push(Some(ExecutingTimer(timeout.deadline, ctx, cb.clone())));
+                call_vec.push(Some(ExecutingTimer {
+                    deadline: timeout.deadline,
+                    raw_ctx: ctx,
+                    callback: cb.clone(),
+                    id: timeout.id,
+                    repeating: true,
+                }));
                 timeout.callback.replace(cb);
             } else {
                 return false;
@@ -341,7 +386,7 @@ pub fn poll_timers(
         true
     });
 
-    let has_items = !state.timers.is_empty();
+    let has_items = !state.timers.is_empty() || !state.deferred.is_empty();
 
     if had_items {
         if lowest - now < MIN_SLEEP {
@@ -358,49 +403,99 @@ pub fn poll_timers(
 
     drop(rt_timers);
 
-    call_vec.sort_unstable_by_key(|v| v.as_ref().map(|v| v.0));
+    call_vec.sort_unstable_by_key(|v| v.as_ref().map(|v| v.deadline));
 
-    let mut is_first_time = true;
-    for item in call_vec.iter_mut() {
-        if let Some(ExecutingTimer(_, ctx, timeout)) = item.take() {
-            let ctx2 = unsafe { Ctx::from_raw(ctx) };
-
-            if is_first_time {
-                if let Err(err) = ctx2.drain_jobs() {
-                    let value = err.into_value(&ctx2)?;
-                    return Err(ctx2.throw(value));
-                }
-                is_first_time = false;
-            }
-
-            if let Ok(timeout) = timeout.restore(&ctx2) {
-                // SAFETY: Since it checks in advance whether it is an Function type, we can always get a pointer to the Function.
-                let uid: usize = unsafe { qjs::JS_VALUE_GET_PTR(timeout.as_raw()) } as usize;
-
-                invoke_async_hook(&ctx2, HookType::Before, ProviderType::None, uid)?;
-
-                timeout.call::<_, ()>(())?;
-
-                invoke_async_hook(&ctx2, HookType::After, ProviderType::None, uid)?;
-            }
-
-            if let Err(err) = ctx2.drain_jobs() {
-                let value = err.into_value(&ctx2)?;
-                return Err(ctx2.throw(value));
-            }
-        }
+    CLEARED_TIMERS.with_borrow_mut(|cleared| cleared.running += 1);
+    let result = run_timers(call_vec);
+    if result.is_err() {
+        // The caller may catch the error, the other timers must still run
+        defer_timers(rt, call_vec.drain(..).flatten());
     }
     call_vec.clear();
+    CLEARED_TIMERS.with_borrow_mut(|cleared| {
+        cleared.running -= 1;
+        if cleared.running == 0 {
+            cleared.ids.clear();
+        }
+    });
+    result?;
 
     if !has_items {
         let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
         let state = get_timer_state(&mut rt_timers, rt);
-        let is_empty = state.timers.is_empty();
-        state.running = !is_empty;
+        let is_empty = state.timers.is_empty() && state.deferred.is_empty();
+        // Only the event loop knows that it stops. Otherwise a second one would
+        // be started, and just one of them is woken for new timers
+        if is_event_loop {
+            state.running = !is_empty;
+        }
 
         return Ok(!is_empty);
     }
     Ok(true)
+}
+
+fn run_timers(call_vec: &mut [Option<ExecutingTimer>]) -> Result<()> {
+    let mut is_first_time = true;
+    for item in call_vec.iter_mut() {
+        let Some(raw_ctx) = item.as_ref().map(|timer| timer.raw_ctx) else {
+            continue;
+        };
+        let ctx = unsafe { Ctx::from_raw(raw_ctx) };
+
+        if is_first_time {
+            drain_jobs(&ctx)?;
+            is_first_time = false;
+        }
+
+        // Only taken once it is about to run, so that it isn't lost before
+        if let Some(timer) = item.take() {
+            if let Ok(callback) = timer.callback.restore(&ctx) {
+                // SAFETY: Since it checks in advance whether it is an Function type, we can always get a pointer to the Function.
+                let uid: usize = unsafe { qjs::JS_VALUE_GET_PTR(callback.as_raw()) } as usize;
+
+                invoke_async_hook(&ctx, HookType::Before, ProviderType::None, uid)?;
+
+                callback.call::<_, ()>(())?;
+
+                invoke_async_hook(&ctx, HookType::After, ProviderType::None, uid)?;
+            }
+
+            drain_jobs(&ctx)?;
+        }
+    }
+    Ok(())
+}
+
+fn drain_jobs(ctx: &Ctx<'_>) -> Result<()> {
+    if let Err(err) = ctx.drain_jobs() {
+        let value = err.into_value(ctx)?;
+        return Err(ctx.throw(value));
+    }
+    Ok(())
+}
+
+/// Keeps the timers that did not run. Intervals are still scheduled
+fn defer_timers(rt: *mut qjs::JSRuntime, timers: impl Iterator<Item = ExecutingTimer>) {
+    let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
+    let state = get_timer_state(&mut rt_timers, rt);
+
+    CLEARED_TIMERS.with_borrow(|cleared| {
+        let timers = timers
+            .filter(|timer| !timer.repeating && !cleared.ids.contains(&timer.id))
+            .map(|timer| Timeout {
+                callback: Some(timer.callback),
+                deadline: timer.deadline,
+                raw_ctx: timer.raw_ctx,
+                id: timer.id,
+                repeating: false,
+                interval: 0,
+            });
+        state.deferred.extend(timers);
+    });
+
+    state.deadline = Instant::now();
+    state.notify.notify_one();
 }
 
 #[cfg(test)]
