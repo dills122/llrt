@@ -6,7 +6,7 @@ use llrt_json::escape::escape_json_string;
 use llrt_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    Ctx, Exception, Function, Module, Object, Result, Value,
+    Ctx, Exception, Function, Module, Object, Result, Type, Value,
 };
 use tracing::trace;
 
@@ -25,7 +25,12 @@ impl PackageLoader {
         module.push_str("const value = require(\"");
 
         module.push_str(name);
-        module.push_str("\");export default value.default||value;");
+        module.push_str("\");export default ");
+        if export_object.type_of() == Type::Object {
+            // The prototype of an instance can have a `default` property too
+            module.push_str("({}).hasOwnProperty.call(value,\"default\")&&");
+        }
+        module.push_str("value.default||value;");
         if let Some(obj) = export_object.as_object() {
             let keys: Result<Vec<String>> = obj.keys().collect();
             let keys = keys?;

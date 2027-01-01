@@ -89,7 +89,8 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
         return Ok(json);
     }
 
-    if let Some(obj) = state.progress.get(&import_name) {
+    if let Some((obj, is_required)) = state.progress.get_mut(&import_name) {
+        *is_required = true;
         let value = obj.clone().into_value();
         return Ok(value);
     }
@@ -97,7 +98,9 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
     trace!("Require: {}", import_specifier);
 
     let obj = Object::new(ctx.clone())?;
-    state.progress.insert(import_name.clone(), obj.clone());
+    state
+        .progress
+        .insert(import_name.clone(), (obj.clone(), false));
     drop(state);
 
     let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
@@ -133,21 +136,35 @@ pub fn require(ctx: Ctx<'_>, specifier: String) -> Result<Value<'_>> {
 
     let exports_obj = state.exports.get(&import_name).cloned();
 
-    state.progress.remove(import_name.as_ref());
+    let placeholder = state.progress.remove(import_name.as_ref());
 
     if let Some(exports_obj) = exports_obj {
         if exports_obj.type_of() == rquickjs::Type::Object {
             if state
                 .progress
                 .values()
-                .any(|progress| exports_obj == progress.clone().into_value())
+                .any(|(progress, _)| exports_obj == progress.clone().into_value())
             {
                 state.cache.insert(import_name, exports_obj.clone());
                 return Ok(exports_obj);
             }
 
-            drop(state);
             let exports = unsafe { exports_obj.as_object().unwrap_unchecked() };
+            let is_required = placeholder.is_some_and(|(_, is_required)| is_required);
+            let has_named_exports = imported_object.keys::<Value>().next().is_some();
+            let is_extensible =
+                unsafe { qjs::JS_IsExtensible(ctx.as_raw().as_ptr(), exports.as_raw()) } == 1;
+            let has_prototype = exports.get_prototype().is_some();
+
+            // CommonJS code is strict here, adding properties to frozen exports would throw. Code
+            // can also use the methods of `Object.prototype` on exports without a prototype.
+            if !is_required && !has_named_exports && is_extensible && has_prototype {
+                state.unused_placeholders.push(obj);
+                state.cache.insert(import_name, exports_obj.clone());
+                return Ok(exports_obj);
+            }
+
+            drop(state);
 
             let primordials = BasePrimordials::get(&ctx)?;
             let get_descriptor = primordials.function_get_own_property_descriptor.clone();
