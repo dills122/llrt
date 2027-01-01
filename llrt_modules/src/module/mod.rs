@@ -13,9 +13,11 @@ use llrt_utils::{
     result::ResultExt,
 };
 use rquickjs::{
+    atom::PredefinedAtom,
+    function::Constructor,
     module::{Declarations, Exports, ModuleDef},
     object::Accessor,
-    prelude::Func,
+    prelude::{Func, This},
     Ctx, Error, Exception, Function, JsLifetime, Module, Object, Result, Value,
 };
 
@@ -78,13 +80,63 @@ impl ModuleHookState<'_> {
     }
 }
 
-#[derive(Default)]
+/// The ES modules the package loader has declared, by resolved path
 pub(crate) struct ModuleCache<'js> {
-    pub(crate) esm: HashMap<Rc<str>, Module<'js>>,
+    esm: HashMap<Rc<str>, CachedModule<'js>>,
+    weak_ref: Option<Constructor<'js>>,
+    deref: Option<Function<'js>>,
+}
+
+struct CachedModule<'js> {
+    module: Module<'js>,
+    /// A `WeakRef` to `import.meta`, which QuickJS releases with the module
+    meta: Option<Object<'js>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for ModuleCache<'js> {
     type Changed<'to> = ModuleCache<'to>;
+}
+
+impl<'js> ModuleCache<'js> {
+    fn new(ctx: &Ctx<'js>) -> Result<Self> {
+        let weak_ref: Option<Constructor> = ctx.globals().get("WeakRef")?;
+        let deref = match &weak_ref {
+            Some(weak_ref) => {
+                let prototype: Object = weak_ref.get(PredefinedAtom::Prototype)?;
+                Some(prototype.get("deref")?)
+            },
+            None => None,
+        };
+
+        Ok(Self {
+            esm: HashMap::new(),
+            weak_ref,
+            deref,
+        })
+    }
+
+    /// QuickJS frees modules when loading fails, so a cached one may be gone
+    pub(crate) fn get(&self, path: &str) -> Result<Option<Module<'js>>> {
+        let Some(cached) = self.esm.get(path) else {
+            return Ok(None);
+        };
+        if let (Some(meta), Some(deref)) = (&cached.meta, &self.deref) {
+            let meta: Value = deref.call((This(meta.clone()),))?;
+            if meta.is_undefined() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(cached.module.clone()))
+    }
+
+    pub(crate) fn insert(&mut self, path: &str, module: Module<'js>) -> Result<()> {
+        let meta = match &self.weak_ref {
+            Some(weak_ref) => Some(weak_ref.construct((module.meta()?,))?),
+            None => None,
+        };
+        self.esm.insert(path.into(), CachedModule { module, meta });
+        Ok(())
+    }
 }
 
 pub struct ModuleModule;
@@ -161,7 +213,7 @@ pub fn init(ctx: &Ctx) -> Result<()> {
 
     ctx.store_userdata(RefCell::new(RequireState::default()))?;
     ctx.store_userdata(RefCell::new(ModuleHookState::default()))?;
-    ctx.store_userdata(RefCell::new(ModuleCache::default()))?;
+    ctx.store_userdata(RefCell::new(ModuleCache::new(ctx)?))?;
 
     let exports_accessor = Accessor::new(
         |ctx| {
