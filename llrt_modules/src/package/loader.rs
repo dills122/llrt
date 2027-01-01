@@ -100,7 +100,7 @@ impl PackageLoader {
 
         let module = if let Some(module) = {
             let cache = binding.borrow();
-            cache.esm.get(path).cloned()
+            cache.get(path)?
         } {
             trace!("+- Loading esm module via cache: {}\n", path);
             (module, None)
@@ -115,7 +115,7 @@ impl PackageLoader {
             let module = Module::declare(ctx.clone(), normalized_name, bytes)?;
             {
                 let mut cache = binding.borrow_mut();
-                cache.esm.insert(path.into(), module.clone());
+                cache.insert(path, module.clone())?;
             }
 
             trace!("+- Loading esm module: {}\n", path);
